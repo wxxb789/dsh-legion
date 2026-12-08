@@ -200,10 +200,9 @@ export function finishRunReceipt(
   })
 }
 
-function publisher(ctx: Pick<Context, 'get'>): RunReceiptPublisher | undefined {
-  const value: unknown = ctx.get('legionReceipts')
-  return typeof value === 'object' && value !== null && 'publish' in value
-    && typeof value.publish === 'function'
+function asPublisher(value: unknown): RunReceiptPublisher | undefined {
+  return typeof value === 'object' && value !== null
+    && typeof (value as { publish?: unknown }).publish === 'function'
     ? value as RunReceiptPublisher
     : undefined
 }
@@ -213,9 +212,14 @@ export function publishRunReceipt(
   session: Session,
   receipt: LiveRunReceipt,
 ): RunReceiptFeedStatus {
-  const candidate: unknown = ctx.get('legionReceipts')
-  if (candidate === undefined) return { status: 'unavailable', failure: 'publisher-unavailable' }
-  const target = publisher(ctx)
+  let target: RunReceiptPublisher | undefined
+  try {
+    const candidate: unknown = ctx.get('legionReceipts')
+    if (candidate === undefined) return { status: 'unavailable', failure: 'publisher-unavailable' }
+    target = asPublisher(candidate)
+  } catch {
+    return { status: 'incompatible', failure: 'publisher-threw' }
+  }
   if (target === undefined) return { status: 'incompatible', failure: 'publisher-interface' }
   let result: unknown
   try {
@@ -237,9 +241,9 @@ export function publishRunReceipt(
 
 /** Clear only companion-retained terminal presentation; execution ignores the result. */
 export function clearRunReceiptTerminal(ctx: Pick<Context, 'get'>, session: Session): void {
-  const target = publisher(ctx)
-  if (target === undefined) return
   try {
+    const target = asPublisher(ctx.get('legionReceipts'))
+    if (target === undefined) return
     target.publish(session, { type: 'clear-terminal', sessionId: String(session.id) })
   } catch {
     // Observation cannot change direct delegation behavior.

@@ -1,24 +1,111 @@
 import {
   assertKnownOrchestrationKeys,
   type CohortSpec,
+  type MemberSlotSpec,
   type StrategySpec,
 } from './orchestration-contract.ts'
 import { deepCopy, deepFreeze, plainRecord } from './internal/value.ts'
-import {
-  CANONICAL_CONFIG_VERSION,
-  CONFIG_KEY_REMOVAL_VERSION,
-  CONFIG_NAMESPACE_VOCABULARY,
-  PUBLISHED_CONFIG_VERSION,
-  SPECIALIST_NAME,
-  type CompiledConfig,
-  type ConfigDeprecationDiagnostic,
-  type LegacyCohortSpec,
-  type LegacyStrategySpec,
-  type MaterializedConfig,
-  type MaterializedCurrentConfig,
-} from './config.ts'
 
-export function cloneAuthoredValue(
+export const SPECIALIST_NAME = /^[a-z][a-z0-9-]*$/
+/** Published 1.x no-target materialize/export version. */
+export const CURRENT_CONFIG_VERSION = 2 as const
+/** Canonical version used by the new current Config interfaces. */
+export const CANONICAL_CONFIG_VERSION = 3 as const
+export const PUBLISHED_CONFIG_VERSION = CURRENT_CONFIG_VERSION
+export const CONFIG_KEY_REMOVAL_VERSION = '2.0.0' as const
+
+/** Current and retired Config Document keys for the 1.x compatibility window. */
+export const CONFIG_NAMESPACE_VOCABULARY = Object.freeze({
+  specialist: Object.freeze({ current: 'specialists', retired: 'profiles' }),
+  defaultSpecialist: Object.freeze({ current: 'defaultSpecialist', retired: 'defaultProfile' }),
+  memberSpecialist: Object.freeze({ current: 'specialist', retired: 'profile' }),
+  cohort: Object.freeze({ current: 'cohorts', retired: 'teams' }),
+  strategyCohort: Object.freeze({ current: 'cohort', retired: 'team' }),
+} as const)
+
+export interface ConfigDeprecationDiagnostic {
+  readonly code: 'LEGION_CONFIG_KEY_DEPRECATED'
+  readonly severity: 'warning'
+  readonly path: string
+  readonly replacement: string
+  readonly removalVersion: typeof CONFIG_KEY_REMOVAL_VERSION
+  readonly message: string
+}
+
+export type LegacyMemberSlotSpec = Omit<MemberSlotSpec, 'specialist'> & { readonly profile: string }
+export type LegacyCohortSpec = Omit<CohortSpec, 'members'> & {
+  readonly members: Readonly<Record<string, LegacyMemberSlotSpec>>
+}
+export type LegacyStrategySpec = Omit<StrategySpec, 'cohort'> & { readonly team: string }
+
+interface SpecialistValidationView {
+  readonly description: string
+  readonly subagentProvider: string
+  readonly agentOptions?: {
+    readonly provider?: string
+    readonly model?: string
+    readonly maxTokens?: number
+  }
+  readonly routes?: readonly {
+    readonly id: string
+    readonly provider: string
+    readonly model: string
+    readonly maxTokens?: number
+    readonly constraints?: {
+      readonly minContextTokens?: number
+      readonly minEffectiveOutputTokens?: number
+    }
+    readonly instructions?: string
+  }[]
+  readonly toolFilter?: {
+    readonly allow?: readonly string[]
+    readonly deny?: readonly string[]
+  }
+  readonly promptFiles?: readonly {
+    readonly root: string
+    readonly path: string
+  }[]
+}
+
+interface CanonicalConfigView<Specialist extends SpecialistValidationView = SpecialistValidationView> {
+  readonly toolName: string
+  readonly enableRunInBackground: boolean
+  readonly enableStrategies: boolean
+  readonly enableDurableRuns: boolean
+  readonly durableRunPolicy: {
+    readonly maxStartsPerActivation: number
+    readonly maxConcurrentTasks: number
+  }
+  readonly resourceRoots: Record<string, string>
+  readonly maxResourceBytes: number
+  readonly defaultSpecialist?: string
+  readonly guidance?: string
+  readonly specialists: Record<string, Specialist>
+  readonly cohorts: Record<string, CohortSpec>
+  readonly strategies: Record<string, StrategySpec>
+}
+
+interface ProjectedPublishedV2Config<Specialist> {
+  readonly configVersion: typeof PUBLISHED_CONFIG_VERSION
+  readonly toolName: string
+  readonly enableRunInBackground: boolean
+  readonly enableStrategies: boolean
+  readonly enableDurableRuns: boolean
+  readonly durableRunPolicy: {
+    readonly maxStartsPerActivation: number
+    readonly maxConcurrentTasks: number
+  }
+  readonly resourceRoots: Record<string, string>
+  readonly maxResourceBytes: number
+  readonly defaultProfile?: string
+  readonly guidance?: string
+  readonly profiles: Record<string, Specialist>
+  readonly catalogLayers: []
+  readonly teams: Record<string, LegacyCohortSpec>
+  readonly strategies: Record<string, LegacyStrategySpec>
+}
+
+function cloneAuthoredValue(
   value: unknown,
   ancestors: WeakSet<object> = new WeakSet(),
 ): unknown {
@@ -49,7 +136,6 @@ export function cloneAuthoredValue(
     ancestors.delete(value)
   }
 }
-
 
 type VocabularyKeys = { readonly current: string; readonly retired: string }
 type NormalizeEntry = (value: unknown, at: string, diagnostics: ConfigDeprecationDiagnostic[]) => unknown
@@ -254,7 +340,7 @@ function normalizeCatalogLayer(
   }
 }
 
-export function normalizeConfigNamespaces(
+function normalizeConfigNamespaces(
   input: unknown,
   diagnostics: ConfigDeprecationDiagnostic[],
 ): unknown {
@@ -287,7 +373,7 @@ export function normalizeConfigNamespaces(
   }
 }
 
-export function assertNoNull(value: unknown, at = 'config'): void {
+function assertNoNull(value: unknown, at = 'config'): void {
   if (value === null) throw new Error(`dsh-legion: ${at} must not be null`)
   if (Array.isArray(value)) {
     value.forEach((child, index) => assertNoNull(child, `${at}[${String(index)}]`))
@@ -320,7 +406,7 @@ export function assertPortableRelativePath(path: string, at: string): void {
   }
 }
 
-export function assertAuthoredConfigVersion(input: unknown): void {
+function assertAuthoredConfigVersion(input: unknown): void {
   const source = plainRecord(input)
   if (source !== undefined
     && Object.hasOwn(source, 'configVersion')
@@ -391,7 +477,7 @@ function assertKnownSpecialists(value: unknown, at: string): void {
   }
 }
 
-export function assertKnownConfigKeys(input: unknown): void {
+function assertKnownConfigKeys(input: unknown): void {
   const source = plainRecord(input)
   assertKnownKeys(
     input,
@@ -415,6 +501,22 @@ export function assertKnownConfigKeys(input: unknown): void {
       assertKnownOrchestrationKeys(layerRecord?.cohorts, layerRecord?.strategies, at)
     })
   }
+}
+
+/**
+ * Clone, validate version/null invariants, normalize v1/v2 retired keys to v3,
+ * and reject unknown keys across one authored Config document in a single pass.
+ */
+export function normalizeAuthoredConfigDialect(
+  input: unknown,
+  diagnostics: ConfigDeprecationDiagnostic[],
+): unknown {
+  const authored = cloneAuthoredValue(input)
+  assertNoNull(authored)
+  assertAuthoredConfigVersion(authored)
+  const normalized = normalizeConfigNamespaces(authored, diagnostics)
+  assertKnownConfigKeys(normalized)
+  return normalized
 }
 
 export function copyNamedEntries<Value>(
@@ -443,7 +545,9 @@ function legacyStrategy(spec: StrategySpec): LegacyStrategySpec {
 }
 
 /** Project canonical v3 data to the published v2 spelling without re-entering validation. */
-export function projectConfigToPublishedV2(config: CompiledConfig): MaterializedConfig {
+export function projectCanonicalToPublishedV2<Specialist extends SpecialistValidationView>(
+  config: CanonicalConfigView<Specialist>,
+): ProjectedPublishedV2Config<Specialist> {
   return deepFreeze({
     configVersion: PUBLISHED_CONFIG_VERSION,
     toolName: config.toolName,
@@ -469,7 +573,7 @@ export function projectConfigToPublishedV2(config: CompiledConfig): Materialized
 }
 
 export function validateCurrentConfig(
-  config: MaterializedCurrentConfig,
+  config: CanonicalConfigView,
   defaultKey: 'defaultSpecialist' | 'defaultProfile',
 ): void {
   const entries = Object.entries(config.specialists)
@@ -546,4 +650,3 @@ export function validateCurrentConfig(
     throw new Error(`dsh-legion: ${defaultKey} "${config.defaultSpecialist}" does not exist`)
   }
 }
-

@@ -84,9 +84,9 @@ function safeCount(value: unknown): value is number {
 }
 
 function isAgent(value: unknown): value is Agent {
-  return typeof value === 'object' && value !== null && 'id' in value && 'session' in value
-    && typeof value.id === 'string'
-    && typeof value.session === 'object'
+  return typeof value === 'object' && value !== null
+    && typeof (value as { id?: unknown }).id === 'string'
+    && typeof (value as { session?: unknown }).session === 'object'
 }
 
 export function buildEvidenceCoverage(
@@ -410,7 +410,6 @@ class HostRunReceiptParticipationObserver implements RunReceiptParticipationObse
   ) {
     this.stageOrder = new Map(stages.map((stage, index) => [stage, index]))
     const self = this
-    const agents: AgentRegistry | undefined = ctx.get('agents')
     this.disposers = [
       ctx.on('subagent/start', function (info: SubagentRunInfo) {
         self.onSubagentStart(carrierKeyOf(this), info)
@@ -426,6 +425,7 @@ class HostRunReceiptParticipationObserver implements RunReceiptParticipationObse
         }
       }),
     ]
+    const agents: AgentRegistry | undefined = ctx.get('agents')
     for (const agent of agents?.list() ?? []) this.agents.set(agent.id, agent)
   }
 

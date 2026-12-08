@@ -10,49 +10,39 @@ import {
 import { resolveCatalogLayers } from './catalog-layer.ts'
 import { deepCopy, deepFreeze } from './internal/value.ts'
 import {
-  assertAuthoredConfigVersion,
-  assertKnownConfigKeys,
-  assertNoNull,
+  CANONICAL_CONFIG_VERSION,
+  CONFIG_KEY_REMOVAL_VERSION,
+  CONFIG_NAMESPACE_VOCABULARY,
+  CURRENT_CONFIG_VERSION,
+  PUBLISHED_CONFIG_VERSION,
+  SPECIALIST_NAME,
   assertPortableRelativePath,
-  cloneAuthoredValue,
   copyNamedEntries,
-  normalizeConfigNamespaces,
-  projectConfigToPublishedV2,
+  normalizeAuthoredConfigDialect,
+  projectCanonicalToPublishedV2,
   validateCurrentConfig,
+  type ConfigDeprecationDiagnostic,
+  type LegacyCohortSpec,
+  type LegacyStrategySpec,
 } from './config-dialect.ts'
 
-export const SPECIALIST_NAME = /^[a-z][a-z0-9-]*$/
+export {
+  CANONICAL_CONFIG_VERSION,
+  CONFIG_KEY_REMOVAL_VERSION,
+  CONFIG_NAMESPACE_VOCABULARY,
+  CURRENT_CONFIG_VERSION,
+  PUBLISHED_CONFIG_VERSION,
+  SPECIALIST_NAME,
+  type ConfigDeprecationDiagnostic,
+  type LegacyCohortSpec,
+  type LegacyStrategySpec,
+}
 /** @deprecated Use SPECIALIST_NAME. */
 export const PROFILE_NAME = SPECIALIST_NAME
-/** Published 1.x no-target materialize/export version. */
-export const CURRENT_CONFIG_VERSION = 2 as const
-/** Canonical version used by the new current Config interfaces. */
-export const CANONICAL_CONFIG_VERSION = 3 as const
-export const PUBLISHED_CONFIG_VERSION = CURRENT_CONFIG_VERSION
 export type ConfigVersion = 1 | typeof PUBLISHED_CONFIG_VERSION | typeof CANONICAL_CONFIG_VERSION
 export type ConfigExportTarget = ConfigVersion | 'legacy-unversioned'
 export const RESULT_CONTRACTS = Object.freeze(['text', 'findings-v1', 'review-v1', 'plan-delta-v1'] as const)
 export type ResultContract = (typeof RESULT_CONTRACTS)[number]
-
-/** Current and retired Config Document keys for the 1.x compatibility window. */
-export const CONFIG_NAMESPACE_VOCABULARY = Object.freeze({
-  specialist: Object.freeze({ current: 'specialists', retired: 'profiles' }),
-  defaultSpecialist: Object.freeze({ current: 'defaultSpecialist', retired: 'defaultProfile' }),
-  memberSpecialist: Object.freeze({ current: 'specialist', retired: 'profile' }),
-  cohort: Object.freeze({ current: 'cohorts', retired: 'teams' }),
-  strategyCohort: Object.freeze({ current: 'cohort', retired: 'team' }),
-} as const)
-
-export const CONFIG_KEY_REMOVAL_VERSION = '2.0.0' as const
-
-export interface ConfigDeprecationDiagnostic {
-  readonly code: 'LEGION_CONFIG_KEY_DEPRECATED'
-  readonly severity: 'warning'
-  readonly path: string
-  readonly replacement: string
-  readonly removalVersion: typeof CONFIG_KEY_REMOVAL_VERSION
-  readonly message: string
-}
 
 export interface MaterializedConfigResult {
   readonly config: MaterializedConfig
@@ -137,11 +127,6 @@ export interface SpecialistSpec {
 /** @deprecated Use SpecialistSpec. */
 export type LegionProfile = SpecialistSpec
 
-type LegacyMemberSlotSpec = Omit<MemberSlotSpec, 'specialist'> & { readonly profile: string }
-export type LegacyCohortSpec = Omit<CohortSpec, 'members'> & {
-  readonly members: Readonly<Record<string, LegacyMemberSlotSpec>>
-}
-export type LegacyStrategySpec = Omit<StrategySpec, 'cohort'> & { readonly team: string }
 interface LegacyCatalogDisableSpec {
   readonly profiles?: readonly string[]
   readonly teams?: readonly string[]
@@ -390,17 +375,16 @@ export const Config = z.object({
   strategies: z.dict(StrategySpecSchema),
 }) as unknown as z<LegionConfig>
 
-export { projectConfigToPublishedV2 }
+/** Project canonical v3 data to the published v2 spelling without re-entering validation. */
+export function projectConfigToPublishedV2(config: CompiledConfig): MaterializedConfig {
+  return projectCanonicalToPublishedV2(config)
+}
 
 function materializeCurrentConfigInternal(
   input: unknown,
   diagnostics: ConfigDeprecationDiagnostic[],
 ): MaterializedCurrentConfig {
-  const authored = cloneAuthoredValue(input)
-  assertNoNull(authored)
-  assertAuthoredConfigVersion(authored)
-  const normalized = normalizeConfigNamespaces(authored, diagnostics)
-  assertKnownConfigKeys(normalized)
+  const normalized = normalizeAuthoredConfigDialect(input, diagnostics)
   const parsedDocument = Config(normalized as LegionConfig | null | undefined) as unknown as CurrentConfig
   validateSettingsSection(parsedDocument as LegionConfig)
   const parsedLayers = parsedDocument.catalogLayers ?? []
