@@ -10,6 +10,15 @@ export function deepCopy<Value>(value: Value): Value {
   ) as Value
 }
 
+/** Narrow unknown input to a plain object record (Object.prototype or null prototype). */
+export function plainRecord(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const prototype = Object.getPrototypeOf(value)
+  return prototype === Object.prototype || prototype === null
+    ? value as Record<string, unknown>
+    : undefined
+}
+
 /** Canonicalize JSON-like data by sorting keys and dropping undefined fields. */
 export function canonicalValue(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonicalValue)
