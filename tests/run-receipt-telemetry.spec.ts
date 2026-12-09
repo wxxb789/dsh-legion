@@ -31,6 +31,7 @@ import { DEFAULT_CATALOG_LAYER } from '../src/default-catalog.ts'
 import { CohortRunId } from '../src/identity.ts'
 import { compileOrchestrationCatalog, compileStrategy } from '../src/orchestration.ts'
 import {
+  clearRunReceiptTerminal,
   createRunReceipt,
   finishRunReceipt,
   observeRunReceiptParticipation,
@@ -1232,5 +1233,106 @@ describe('Run Receipt public publication and degraded execution', () => {
     })
     expect(outcome.receipt.tokenTotals).toMatchObject({ cacheReadTokens: null, cacheWriteTokens: null })
     expect(outcome.receipt.coverage.tokens).toBe('partial')
+  })
+
+  it('accepts Proxy publishers exposing publish via get trap and ignores throwing probes on clear', async () => {
+    const { parent } = await setup({
+      name: 'remote',
+      capabilities: FULL_PROVIDER_CAPABILITIES,
+      inheritsParentContext: false,
+      async start() { throw new Error('unused') },
+    })
+    const { plan } = executionPlan()
+    const receipt = createRunReceipt(plan, CohortRunId('team-run-123e4567-e89b-42d3-a456-426614174000'), parent.session.id)
+    const seen: ReceiptPublication[] = []
+    const proxyPublisher = new Proxy({}, {
+      has() { return false },
+      get(_target, prop) {
+        if (prop === 'publish') {
+          return (_session: Session, publication: ReceiptPublication): ReceiptPublicationResult => {
+            seen.push(publication)
+            return { ok: true, changed: true, revision: seen.length }
+          }
+        }
+        return undefined
+      },
+    })
+    const proxyCtx = { get: (key: string) => key === 'legionReceipts' ? proxyPublisher : undefined } as unknown as Pick<Context, 'get'>
+    expect(publishRunReceipt(proxyCtx, parent.session, receipt)).toEqual({ status: 'available', failure: null })
+    clearRunReceiptTerminal(proxyCtx, parent.session)
+    expect(seen.map(item => item.type)).toEqual(['replace', 'clear-terminal'])
+
+    const throwingProxy = new Proxy({}, {
+      get() { throw new Error('boom') },
+    })
+    const throwingCtx = { get: (key: string) => key === 'legionReceipts' ? throwingProxy : undefined } as unknown as Pick<Context, 'get'>
+    expect(publishRunReceipt(throwingCtx, parent.session, receipt)).toEqual({
+      status: 'incompatible',
+      failure: 'publisher-threw',
+    })
+    expect(() => clearRunReceiptTerminal(throwingCtx, parent.session)).not.toThrow()
+  })
+
+  it('snapshots AgentRegistry after Cordis listener registration so synchronously replaced registries are observed', async () => {
+    const { ctx, parent } = await setup({
+      name: 'remote',
+      capabilities: FULL_PROVIDER_CAPABILITIES,
+      inheritsParentContext: false,
+      async start() { throw new Error('unused') },
+    })
+    const childSession = ctx.sessions.create(SessionId('late-reg-direct'), {
+      meta: { parentSession: parent.session.id, origin: 'subagent', delegationDepth: 1 },
+    })
+    const nestedSession = ctx.sessions.create(SessionId('late-reg-nested'), {
+      meta: { parentSession: childSession.id, origin: 'subagent', delegationDepth: 2 },
+    })
+    const directAgent = { id: childSession.id, session: childSession, status: 'running' as AgentStatus } as unknown as Agent
+    const nestedAgent = { id: nestedSession.id, session: nestedSession, status: 'running' as AgentStatus } as unknown as Agent
+    const observations: RunReceiptObservation[] = []
+    const initialRegistry = {
+      list: () => [directAgent],
+      get: (id: SessionId) => id === directAgent.id ? directAgent : undefined,
+    } as unknown as AgentRegistry
+    const replacementRegistry = {
+      list: () => [directAgent, nestedAgent],
+      get: (id: SessionId) => id === directAgent.id ? directAgent : id === nestedAgent.id ? nestedAgent : undefined,
+    } as unknown as AgentRegistry
+    let currentRegistry: AgentRegistry = initialRegistry
+    const observerCtx = new Proxy(ctx, {
+      get(target, prop, receiver) {
+        if (prop === 'get') {
+          return (name: string) => name === 'agents' ? currentRegistry : target.get(name as never)
+        }
+        if (prop === 'on') {
+          return (...args: Parameters<Context['on']>) => {
+            currentRegistry = replacementRegistry
+            return target.on(...args)
+          }
+        }
+        return Reflect.get(target, prop, receiver)
+      },
+    })
+    const observer = observeRunReceiptParticipation(observerCtx, parent, ['stage-a'], observation => {
+      observations.push(observation)
+    })
+    const directRunId = SubagentRunId('run-direct-late')
+    const nestedRunId = SubagentRunId('run-nested-late')
+    ctx.emit(scopeTarget(ctx.subagents, parent), 'subagent/start', {
+      runId: directRunId,
+      provider: 'spawn',
+      id: childSession.id,
+      local: true,
+    })
+    observer.trackChild(childSession.id, directAgent, { stage: 'stage-a', member: 'worker', childIndex: 0 })
+    ctx.emit(scopeTarget(ctx.subagents, directAgent), 'subagent/start', {
+      runId: nestedRunId,
+      provider: 'spawn',
+      id: nestedSession.id,
+      local: true,
+    })
+    observer.dispose()
+
+    const latest = observations.at(-1)
+    expect(latest?.participation.rows.map(row => row.childId)).toEqual(['late-reg-direct', 'late-reg-nested'])
   })
 })

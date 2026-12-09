@@ -31,8 +31,10 @@ const CURRENT_YAML_PREFIXES = ['examples/', 'presets/']
 const CURRENT_YAML_DOCS = new Set(['cordis.patch.yml'])
 const PUBLIC_VOCABULARY_SOURCE = [
   'src/index.ts',
+  'src/delegation-tool.ts',
   'src/compiler.ts',
   'src/orchestration.ts',
+  'src/orchestration-template.ts',
   'src/explain.ts',
   'src/execution.ts',
   'src/prompt.ts',
@@ -54,7 +56,7 @@ const PROSE_COMPATIBILITY_ALLOWLIST = [
 ] as const
 const SOURCE_COMPATIBILITY_ALLOWLIST = [
   {
-    path: 'src/index.ts',
+    path: 'src/delegation-tool.ts',
     match: /input\.profile|deprecated profile|profile must be|value\.profile|profile: plan\.specialist|['"]profile['"]/u,
     reason: 'The hidden 1.x request parser and published direct-result field remain compatible.',
   },
@@ -67,6 +69,11 @@ const SOURCE_COMPATIBILITY_ALLOWLIST = [
     path: 'src/orchestration.ts',
     match: /defineProperty\([^\n]*['"](?:profile|team)['"]/u,
     reason: 'Non-enumerable and digest-only fields preserve durable V1 compiled-plan bytes.',
+  },
+  {
+    path: 'src/orchestration-template.ts',
+    match: /defineProperty\([^\n]*['"](?:profile|team)['"]/u,
+    reason: 'Non-enumerable primitive profile field preserves durable V1 compiled-plan bytes.',
   },
   {
     path: 'src/explain.ts',

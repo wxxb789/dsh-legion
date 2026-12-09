@@ -49,6 +49,51 @@ function run(program, args) {
 }
 
 const isDshPackage = name => name === '@deepseek-ai/dsh' || name.startsWith('@deepseek-ai/dsh-')
+
+function lockedNonDshImporterVersions(source) {
+  const lines = source.split(/\r?\n/)
+  const start = lines.findIndex(line => line === 'importers:')
+  if (start === -1) return new Map()
+  const pinned = new Map()
+  let inGroup = false
+  let currentPkg
+  for (let index = start + 1; index < lines.length; index += 1) {
+    const line = lines[index]
+    if (/^[^ #]/.test(line)) break
+    if (/^    (?:dependencies|devDependencies|optionalDependencies):$/.test(line)) {
+      inGroup = true
+      currentPkg = undefined
+      continue
+    }
+    if (/^  [^ ]/.test(line) || /^    [^ ]/.test(line)) {
+      inGroup = false
+      currentPkg = undefined
+      continue
+    }
+    if (!inGroup) continue
+    const pkgMatch = /^      (.+):$/.exec(line)
+    if (pkgMatch !== null) {
+      currentPkg = pkgMatch[1].replace(/^['"]|['"]$/g, '')
+      continue
+    }
+    const versionMatch = /^        version:\s+(.+)$/.exec(line)
+    if (versionMatch !== null && currentPkg !== undefined) {
+      const raw = versionMatch[1].trim().replace(/^['"]|['"]$/g, '')
+      const bare = raw.split('(')[0]
+      if (!isDshPackage(currentPkg)
+        && !bare.startsWith('link:')
+        && !bare.startsWith('file:')
+        && !bare.startsWith('workspace:')
+        && bare.length > 0
+        && !pinned.has(currentPkg)) {
+        pinned.set(currentPkg, bare)
+      }
+      currentPkg = undefined
+    }
+  }
+  return pinned
+}
+
 function booleanMapBlock(source, key, sourceLabel) {
   const lines = source.split(/\r?\n/)
   const start = lines.findIndex(line => line === `${key}:`)
@@ -163,8 +208,10 @@ for (const [selector, allowed] of policyBuilds.values) {
 for (const [name, allowed] of workspaceBuilds.values) allowBuilds.set(name, allowed)
 const buildPolicy = [...allowBuilds].sort(([left], [right]) => left.localeCompare(right))
   .map(([name, allowed]) => `  ${JSON.stringify(name)}: ${String(allowed)}`)
-const overrides = [...closure].sort().map(name => [name, tarballs.get(name)])
-  .map(([name, packed]) => `  ${JSON.stringify(name)}: ${JSON.stringify(packed.specFor(projectRoot))}`)
+const overrideEntries = new Map(lockedNonDshImporterVersions(lockSource))
+for (const name of closure) overrideEntries.set(name, tarballs.get(name).specFor(projectRoot))
+const overrides = [...overrideEntries].sort(([left], [right]) => left.localeCompare(right))
+  .map(([name, spec]) => `  ${JSON.stringify(name)}: ${JSON.stringify(spec)}`)
 const workspaceWithOverrides = `${workspaceBuilds.without}
 
 allowBuilds:
