@@ -1,4 +1,5 @@
-import { mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { spawn, type ChildProcess } from 'node:child_process'
+import { closeSync, mkdtempSync, openSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -6,8 +7,16 @@ import { fileURLToPath } from 'node:url'
 const MAX_CAPTURE_BYTES = 256 * 1024
 const CLOSE_GRACE_MS = 2_000
 const CMD_ARGUMENT_UNSAFE = /[&|<>^%!"()\r\n\0]/u
+const CMD_PROGRAM_UNSAFE = /[&|<>^%!"()\r\n\0]/u
+const CMD_NEEDS_QUOTING = /[\s,;=]/u
 
 export const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000
+
+export interface ResolvedInvocation {
+  readonly command: string
+  readonly args: readonly string[]
+  readonly verbatim?: true
+}
 
 export interface RunCommandOptions {
   readonly program: string
@@ -68,26 +77,57 @@ export function findExecutable(
   return undefined
 }
 
+function quoteCmdArgument(value: string): string {
+  return value === '' || CMD_NEEDS_QUOTING.test(value) ? `"${value}"` : value
+}
+
+function batchInvocation(
+  command: string,
+  args: readonly string[],
+  environment: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): ResolvedInvocation {
+  if (CMD_PROGRAM_UNSAFE.test(command)) {
+    throw new Error(`refusing to launch ${JSON.stringify(command)} through cmd.exe: unsafe cmd.exe metacharacter in executable`)
+  }
+  for (const arg of args) {
+    if (CMD_ARGUMENT_UNSAFE.test(arg)) {
+      throw new Error(`refusing to launch ${command}: unsafe cmd.exe metacharacter in ${JSON.stringify(arg)}`)
+    }
+  }
+  const shell = envValue(environment, 'ComSpec', platform) ?? 'cmd.exe'
+  const quotedCommand = `"${command}"`
+  const line = [quotedCommand, ...args.map(quoteCmdArgument)].join(' ')
+  return { command: shell, args: ['/d', '/s', '/c', `"${line}"`], verbatim: true }
+}
+
+export function resolveInvocation(
+  program: string, args: readonly string[],
+  environment: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform,
+): ResolvedInvocation {
+  if (platform === 'win32' && program === 'pnpm') {
+    const execPath = envValue(environment, 'npm_execpath', platform)
+    if (execPath !== undefined && /[\\/]pnpm(?:\.[cm]?js)?$/iu.test(execPath)) {
+      return {
+        command: envValue(environment, 'npm_node_execpath', platform) ?? process.execPath,
+        args: [execPath, ...args],
+      }
+    }
+    if (execPath !== undefined && /\.exe$/iu.test(execPath)) return { command: execPath, args: [...args] }
+  }
+  const resolved = isAbsolute(program) ? program : findExecutable(program, environment, platform) ?? program
+  if (platform === 'win32' && /\.(?:cmd|bat)$/iu.test(resolved)) {
+    return batchInvocation(resolved, args, environment, platform)
+  }
+  return { command: resolved, args: [...args] }
+}
+
 export function resolveArgv(
   program: string, args: readonly string[],
   environment: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform,
 ): string[] {
-  if (platform === 'win32' && program === 'pnpm') {
-    const execPath = envValue(environment, 'npm_execpath', platform)
-    if (execPath !== undefined && /[\\/]pnpm(?:\.[cm]?js)?$/iu.test(execPath)) {
-      return [envValue(environment, 'npm_node_execpath', platform) ?? process.execPath, execPath, ...args]
-    }
-    if (execPath !== undefined && /\.exe$/iu.test(execPath)) return [execPath, ...args]
-  }
-  const resolved = isAbsolute(program) ? program : findExecutable(program, environment, platform) ?? program
-  if (platform === 'win32' && /\.(?:cmd|bat)$/iu.test(resolved)) {
-    for (const arg of args) {
-      if (CMD_ARGUMENT_UNSAFE.test(arg)) {
-        throw new Error(`refusing to launch ${resolved}: unsafe cmd.exe metacharacter in ${JSON.stringify(arg)}`)
-      }
-    }
-  }
-  return [resolved, ...args]
+  const invocation = resolveInvocation(program, args, environment, platform)
+  return [invocation.command, ...invocation.args]
 }
 
 export function isDirectRun(importMetaUrl: string, argv: readonly string[] = process.argv): boolean {
@@ -118,51 +158,127 @@ function killProcessTree(pid: number): void {
   }
 }
 
-/** Run one argv-array command with temp-file stdio and a hard tree-kill deadline. */
-export async function runCommand({
-  program, args = [], cwd, timeoutMs = DEFAULT_TIMEOUT_MS, env = process.env,
-}: RunCommandOptions): Promise<CommandResult> {
-  const argv = resolveArgv(program, args, env)
-  const captureRoot = mkdtempSync(join(realpathSync.native(tmpdir()), 'dsh-legion-harness-'))
-  const stdoutPath = join(captureRoot, 'stdout.log')
-  const stderrPath = join(captureRoot, 'stderr.log')
-  let child: Bun.Subprocess<'ignore', 'ignore', 'ignore'> | Bun.Subprocess
+type SpawnOutcome =
+  | { readonly error: Error }
+  | { readonly status: number | null; readonly signal: NodeJS.Signals | null }
+
+async function runViaNodeSpawn(
+  invocation: ResolvedInvocation,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  stdoutPath: string,
+  stderrPath: string,
+  timeoutMs: number,
+): Promise<{ readonly outcome: SpawnOutcome; readonly timedOut: boolean }> {
+  const stdoutFd = openSync(stdoutPath, 'w')
+  const stderrFd = openSync(stderrPath, 'w')
+  let child: ChildProcess
   try {
-    child = Bun.spawn(argv, {
-      cwd, env: env as Record<string, string | undefined>,
-      stdin: 'ignore', stdout: Bun.file(stdoutPath), stderr: Bun.file(stderrPath), windowsHide: true,
+    child = spawn(invocation.command, invocation.args, {
+      cwd,
+      env,
+      shell: false,
+      windowsHide: true,
+      windowsVerbatimArguments: invocation.verbatim === true,
+      detached: process.platform !== 'win32',
+      stdio: ['ignore', stdoutFd, stderrFd],
     })
-  } catch (error) {
-    try { rmSync(captureRoot, { recursive: true, force: true, maxRetries: 3 }) } catch { /* ignore */ }
-    return {
-      status: null, signal: null, error: error instanceof Error ? error : new Error(String(error)),
-      timedOut: false, stdout: '', stderr: '', command: argv.join(' '),
-    }
+  } finally {
+    closeSync(stdoutFd)
+    closeSync(stderrFd)
   }
+  const completion = Promise.withResolvers<SpawnOutcome>()
+  child.once('error', (error: Error) => { completion.resolve({ error }) })
+  child.once('close', (status, signal) => { completion.resolve({ status, signal }) })
 
   let timedOut = false
+  let outcome: SpawnOutcome
   if (timeoutMs > 0) {
-    const deadline = Promise.withResolvers<void>()
-    const timer = setTimeout(() => { timedOut = true; killProcessTree(child.pid); deadline.resolve() }, timeoutMs)
-    await Promise.race([child.exited, deadline.promise])
+    const deadline = Promise.withResolvers<SpawnOutcome>()
+    const timer = setTimeout(() => {
+      timedOut = true
+      if (child.pid !== undefined) killProcessTree(child.pid)
+      try { child.kill('SIGKILL') } catch { /* exited */ }
+      deadline.resolve({ status: null, signal: 'SIGKILL' })
+    }, timeoutMs)
+    outcome = await Promise.race([completion.promise, deadline.promise])
     clearTimeout(timer)
     if (timedOut) {
       const grace = Promise.withResolvers<void>()
       const graceTimer = setTimeout(grace.resolve, CLOSE_GRACE_MS)
-      await Promise.race([child.exited, grace.promise])
+      await Promise.race([completion.promise, grace.promise])
       clearTimeout(graceTimer)
     }
   } else {
-    await child.exited
+    outcome = await completion.promise
+  }
+  return { outcome, timedOut }
+}
+
+/** Run one argv-array command with temp-file stdio and a hard tree-kill deadline. */
+export async function runCommand({
+  program, args = [], cwd, timeoutMs = DEFAULT_TIMEOUT_MS, env = process.env,
+}: RunCommandOptions): Promise<CommandResult> {
+  const invocation = resolveInvocation(program, args, env)
+  const argv = [invocation.command, ...invocation.args]
+  const captureRoot = mkdtempSync(join(realpathSync.native(tmpdir()), 'dsh-legion-harness-'))
+  const stdoutPath = join(captureRoot, 'stdout.log')
+  const stderrPath = join(captureRoot, 'stderr.log')
+  const useNodeSpawn = process.platform !== 'win32' || invocation.verbatim === true
+
+  let status: number | null = null
+  let signal: NodeJS.Signals | null = null
+  let error: Error | undefined
+  let timedOut = false
+
+  if (useNodeSpawn) {
+    try {
+      const result = await runViaNodeSpawn(invocation, cwd, env, stdoutPath, stderrPath, timeoutMs)
+      timedOut = result.timedOut
+      if ('error' in result.outcome) {
+        error = result.outcome.error
+      } else {
+        status = timedOut ? null : result.outcome.status
+        signal = timedOut ? 'SIGKILL' : result.outcome.signal
+      }
+    } catch (spawnError) {
+      error = spawnError instanceof Error ? spawnError : new Error(String(spawnError))
+    }
+  } else {
+    let child: Bun.Subprocess<'ignore', 'ignore', 'ignore'> | Bun.Subprocess
+    try {
+      child = Bun.spawn(argv, {
+        cwd, env: env as Record<string, string | undefined>,
+        stdin: 'ignore', stdout: Bun.file(stdoutPath), stderr: Bun.file(stderrPath), windowsHide: true,
+      })
+    } catch (spawnError) {
+      try { rmSync(captureRoot, { recursive: true, force: true, maxRetries: 3 }) } catch { /* ignore */ }
+      return {
+        status: null, signal: null, error: spawnError instanceof Error ? spawnError : new Error(String(spawnError)),
+        timedOut: false, stdout: '', stderr: '', command: argv.join(' '),
+      }
+    }
+    if (timeoutMs > 0) {
+      const deadline = Promise.withResolvers<void>()
+      const timer = setTimeout(() => { timedOut = true; killProcessTree(child.pid); deadline.resolve() }, timeoutMs)
+      await Promise.race([child.exited, deadline.promise])
+      clearTimeout(timer)
+      if (timedOut) {
+        const grace = Promise.withResolvers<void>()
+        const graceTimer = setTimeout(grace.resolve, CLOSE_GRACE_MS)
+        await Promise.race([child.exited, grace.promise])
+        clearTimeout(graceTimer)
+      }
+    } else {
+      await child.exited
+    }
+    status = timedOut ? null : child.exitCode
+    signal = timedOut ? 'SIGKILL' : (child.signalCode as NodeJS.Signals | null)
   }
 
   const [stdout, stderr] = await Promise.all([readBounded(stdoutPath), readBounded(stderrPath)])
   try { rmSync(captureRoot, { recursive: true, force: true, maxRetries: 3 }) } catch { /* busy */ }
-  return {
-    status: timedOut ? null : child.exitCode,
-    signal: timedOut ? 'SIGKILL' : (child.signalCode as NodeJS.Signals | null),
-    error: undefined, timedOut, stdout, stderr, command: argv.join(' '),
-  }
+  return { status, signal, error, timedOut, stdout, stderr, command: argv.join(' ') }
 }
 
 export function formatDuration(milliseconds: number): string {

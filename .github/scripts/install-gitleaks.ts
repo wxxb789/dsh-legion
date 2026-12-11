@@ -1,11 +1,18 @@
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, appendFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { appendFileSync, chmodSync, existsSync, mkdirSync, realpathSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-const VERSION = '8.30.1'
+export const VERSION = '8.30.1'
 const BASE_URL = `https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}`
 
-const TARGETS: Readonly<Record<string, { readonly archive: string; readonly sha256: string; readonly bin: string }>> = {
+export interface GitleaksTarget {
+  readonly archive: string
+  readonly sha256: string
+  readonly bin: string
+}
+
+export const TARGETS: Readonly<Record<string, GitleaksTarget>> = {
   'linux-x64': {
     archive: `gitleaks_${VERSION}_linux_x64.tar.gz`,
     sha256: '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb',
@@ -23,43 +30,89 @@ const TARGETS: Readonly<Record<string, { readonly archive: string; readonly sha2
   },
 }
 
-const key = `${process.platform}-${process.arch}`
-const target = TARGETS[key]
-if (target === undefined) throw new Error(`unsupported gitleaks platform: ${key}`)
+export function isDirectRun(importMetaUrl: string, argv: readonly string[] = process.argv): boolean {
+  const entry = argv[1]
+  if (entry === undefined) return false
+  const canon = (p: string): string => { try { return realpathSync.native(resolve(p)) } catch { return resolve(p) } }
+  const self = canon(fileURLToPath(importMetaUrl))
+  const target = canon(entry)
+  return process.platform === 'win32' ? self.toLowerCase() === target.toLowerCase() : self === target
+}
 
-const runnerTemp = process.env.RUNNER_TEMP
-const githubPath = process.env.GITHUB_PATH
-if (!runnerTemp || !githubPath) throw new Error('RUNNER_TEMP and GITHUB_PATH are required')
-
-const dest = join(runnerTemp, `dsh-legion-gitleaks-${VERSION}`)
-const binPath = join(dest, target.bin)
-mkdirSync(dest, { recursive: true })
-
-function installedVersion(): string {
+export function probeInstalledVersion(binPath: string): string {
   if (!existsSync(binPath)) return ''
-  const res = Bun.spawnSync([binPath, 'version'], { stdout: 'pipe', stderr: 'ignore', windowsHide: true })
-  return res.exitCode === 0 ? res.stdout.toString('utf8').trim() : ''
-}
-
-if (installedVersion() !== VERSION) {
-  const response = await fetch(`${BASE_URL}/${target.archive}`, { signal: AbortSignal.timeout(60_000) })
-  if (!response.ok) throw new Error(`failed to download ${target.archive}: HTTP ${String(response.status)}`)
-  const bytes = new Uint8Array(await response.arrayBuffer())
-  const actual = createHash('sha256').update(bytes).digest('hex')
-  if (actual !== target.sha256) {
-    throw new Error(`gitleaks checksum mismatch: expected ${target.sha256}, got ${actual}`)
+  try {
+    const res = Bun.spawnSync([binPath, 'version'], { stdout: 'pipe', stderr: 'ignore', windowsHide: true })
+    return res.exitCode === 0 ? res.stdout.toString('utf8').trim() : ''
+  } catch {
+    return ''
   }
-  const archivePath = join(dest, target.archive)
-  await Bun.write(archivePath, bytes)
-  const extractArgs = target.archive.endsWith('.zip')
-    ? ['tar', '-xf', archivePath, '-C', dest, target.bin]
-    : ['tar', '-xzf', archivePath, '-C', dest, target.bin]
-  const extract = Bun.spawnSync(extractArgs, { stdout: 'inherit', stderr: 'inherit', windowsHide: true })
-  if (extract.exitCode !== 0) throw new Error(`failed to extract ${target.archive}`)
-  if (process.platform !== 'win32') chmodSync(binPath, 0o755)
 }
 
-if (installedVersion() !== VERSION) {
-  throw new Error(`gitleaks version check failed at ${binPath}`)
+export function verifySha256(bytes: Uint8Array, expectedSha256: string): void {
+  const actual = createHash('sha256').update(bytes).digest('hex')
+  if (actual !== expectedSha256) {
+    throw new Error(`gitleaks checksum mismatch: expected ${expectedSha256}, got ${actual}`)
+  }
 }
-appendFileSync(githubPath, `${dest}\n`)
+
+export function extractCommand(
+  archivePath: string,
+  dest: string,
+  bin: string,
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  if (archivePath.endsWith('.zip')) {
+    if (platform === 'win32') {
+      const systemRoot = env.SystemRoot ?? env.SYSTEMROOT ?? 'C:\\Windows'
+      const windowsTar = join(systemRoot, 'System32', 'tar.exe')
+      if (existsSync(windowsTar)) {
+        return [windowsTar, '-xf', archivePath, '-C', dest, bin]
+      }
+      return [
+        'powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+        `Expand-Archive -LiteralPath '${archivePath.replace(/'/gu, "''")}' -DestinationPath '${dest.replace(/'/gu, "''")}' -Force`,
+      ]
+    }
+    return ['unzip', '-o', archivePath, bin, '-d', dest]
+  }
+  return ['tar', '-xzf', archivePath, '-C', dest, bin]
+}
+
+export async function main(env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  const key = `${process.platform}-${process.arch}`
+  const target = TARGETS[key]
+  if (target === undefined) throw new Error(`unsupported gitleaks platform: ${key}`)
+
+  const runnerTemp = env.RUNNER_TEMP
+  const githubPath = env.GITHUB_PATH
+  if (!runnerTemp || !githubPath) throw new Error('RUNNER_TEMP and GITHUB_PATH are required')
+
+  const dest = join(runnerTemp, `dsh-legion-gitleaks-${VERSION}`)
+  const binPath = join(dest, target.bin)
+  mkdirSync(dest, { recursive: true })
+
+  if (probeInstalledVersion(binPath) !== VERSION) {
+    const response = await fetch(`${BASE_URL}/${target.archive}`, { signal: AbortSignal.timeout(60_000) })
+    if (!response.ok) throw new Error(`failed to download ${target.archive}: HTTP ${String(response.status)}`)
+    const bytes = new Uint8Array(await response.arrayBuffer())
+    verifySha256(bytes, target.sha256)
+    const archivePath = join(dest, target.archive)
+    await Bun.write(archivePath, bytes)
+    const extract = Bun.spawnSync(extractCommand(archivePath, dest, target.bin, process.platform, env), {
+      stdout: 'inherit', stderr: 'inherit', windowsHide: true,
+    })
+    if (extract.exitCode !== 0) throw new Error(`failed to extract ${target.archive}`)
+    if (process.platform !== 'win32') chmodSync(binPath, 0o755)
+  }
+
+  if (probeInstalledVersion(binPath) !== VERSION) {
+    throw new Error(`gitleaks version check failed at ${binPath}`)
+  }
+  appendFileSync(githubPath, `${dest}\n`)
+}
+
+if (isDirectRun(import.meta.url)) {
+  await main()
+}

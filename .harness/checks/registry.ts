@@ -152,7 +152,7 @@ export const checks: readonly RegistryCheck[] = [
   },
   {
     id: 'secrets',
-    title: 'Scan git history for secrets with gitleaks',
+    title: 'Scan working tree for secrets with gitleaks',
     groups: ['quality'],
     optional: true,
     command: checkSecrets,

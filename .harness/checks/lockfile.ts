@@ -12,6 +12,9 @@ const FORBIDDEN_PATTERNS: readonly (readonly [string, RegExp])[] = [
 ]
 
 const LOCKFILE_NAMES = ['pnpm-lock.yaml', 'bun.lock'] as const
+const NPMJS_PREFIX = /^https:\/\/registry\.npmjs\.org\//u
+const TARBALL_KEY_VALUE = /\btarball:\s*(?:'([^']+)'|"([^"]+)"|([^,\s}]+))/gu
+const BUN_LOCK_URL = /"(https?:\/\/[^"]+)"/gu
 
 export function lockfileViolations(name: string, content: string): string[] {
   const violations: string[] = []
@@ -23,9 +26,19 @@ export function lockfileViolations(name: string, content: string): string[] {
         violations.push(`${name}:${index + 1}: ${label}: ${line.trim()}`)
       }
     }
-    const tarballMatch = /^\s*tarball:\s*(\S+)/u.exec(line)
-    if (tarballMatch?.[1] !== undefined && !/^https:\/\/registry\.npmjs\.org\//u.test(tarballMatch[1])) {
-      violations.push(`${name}:${index + 1}: non-npmjs tarball URL: ${tarballMatch[1]}`)
+    for (const match of line.matchAll(TARBALL_KEY_VALUE)) {
+      const url = (match[1] ?? match[2] ?? match[3] ?? '').trim()
+      if (url !== '' && !NPMJS_PREFIX.test(url)) {
+        violations.push(`${name}:${index + 1}: non-npmjs tarball URL: ${url}`)
+      }
+    }
+    if (name === 'bun.lock') {
+      for (const match of line.matchAll(BUN_LOCK_URL)) {
+        const url = match[1] ?? ''
+        if (/\.(?:tgz|tar\.gz)(?:[?#].*)?$/iu.test(url) && !NPMJS_PREFIX.test(url)) {
+          violations.push(`${name}:${index + 1}: non-npmjs tarball URL: ${url}`)
+        }
+      }
     }
   }
   return violations
