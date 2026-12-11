@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process'
+import type { ChildProcess } from 'node:child_process'
 import { closeSync, mkdtempSync, openSync, readSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
@@ -13,11 +14,44 @@ const CMD_PROGRAM_UNSAFE = /["\r\n\0]/u
 
 export const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000
 
-export function normalizeNewlines(text) {
+export interface ResolvedInvocation {
+  readonly command: string
+  readonly args: string[]
+  readonly verbatim?: true
+}
+
+export interface RunCommandOptions {
+  readonly program: string
+  readonly args?: readonly string[]
+  readonly cwd: string
+  readonly timeoutMs?: number
+  readonly env?: NodeJS.ProcessEnv
+}
+
+export interface CommandResult {
+  readonly status: number | null
+  readonly signal: NodeJS.Signals | null
+  readonly error: Error | undefined
+  readonly timedOut: boolean
+  readonly durationMs: number
+  readonly stdout: string
+  readonly stderr: string
+  readonly command: string
+}
+
+type CommandOutcome =
+  | { readonly error: Error }
+  | { readonly status: number | null; readonly signal: NodeJS.Signals | null }
+
+export function normalizeNewlines(text: string): string {
   return text.replace(/\r\n?/gu, '\n')
 }
 
-function environmentValue(environment, key, platform = process.platform) {
+function environmentValue(
+  environment: NodeJS.ProcessEnv,
+  key: string,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
   if (environment[key] !== undefined) return environment[key]
   if (platform !== 'win32') return undefined
   const wanted = key.toLowerCase()
@@ -27,7 +61,7 @@ function environmentValue(environment, key, platform = process.platform) {
   return undefined
 }
 
-function withoutSurroundingQuotes(value) {
+function withoutSurroundingQuotes(value: string): string {
   const trimmed = value.trim()
   return trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')
     ? trimmed.slice(1, -1)
@@ -39,7 +73,11 @@ function withoutSurroundingQuotes(value) {
  * sitting next to `tool.CMD` can never win. A name that already carries an extension is
  * probed literally.
  */
-function executableNames(name, environment, platform) {
+function executableNames(
+  name: string,
+  environment: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): string[] {
   if (platform !== 'win32') return [name]
   const extensions = environmentValue(environment, 'PATHEXT', platform) ?? '.COM;.EXE;.BAT;.CMD'
   return extensions
@@ -51,7 +89,11 @@ function executableNames(name, environment, platform) {
 }
 
 /** Resolve an executable through PATH and PATHEXT without a shell. */
-export function findExecutable(name, environment = process.env, platform = process.platform) {
+export function findExecutable(
+  name: string,
+  environment: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
   if (isAbsolute(name)) {
     try {
       return statSync(name).isFile() ? name : undefined
@@ -77,11 +119,16 @@ export function findExecutable(name, environment = process.env, platform = proce
   return undefined
 }
 
-function isBatchFile(path) {
+function isBatchFile(path: string): boolean {
   return /\.(?:cmd|bat)$/iu.test(path)
 }
 
-function batchInvocation(command, args, environment, platform) {
+function batchInvocation(
+  command: string,
+  args: readonly string[],
+  environment: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): ResolvedInvocation {
   if (CMD_PROGRAM_UNSAFE.test(command)) {
     throw new Error(`refusing to launch ${JSON.stringify(command)} through cmd.exe: the program path is not shell-safe`)
   }
@@ -97,14 +144,21 @@ function batchInvocation(command, args, environment, platform) {
   return { command: shell, args: ['/d', '/s', '/c', `"${line}"`], verbatim: true }
 }
 
-export function resolveInvocation(program, args, environment = process.env, platform = process.platform) {
+export function resolveInvocation(
+  program: string,
+  args: readonly string[],
+  environment: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): ResolvedInvocation {
   if (program === 'pnpm') {
     const invocation = resolveNativeInvocation('pnpm', [...args], {
       env: environment,
       platform,
       findExecutable: name => findExecutable(name, environment, platform),
     })
-    if (invocation.command !== 'pnpm') return { ...invocation, args: [...invocation.args] }
+    if (invocation.command !== 'pnpm') {
+      return { command: invocation.command, args: [...invocation.args] }
+    }
     const executable = findExecutable('pnpm', environment, platform)
     if (executable === undefined) throw new Error('pnpm was not found on PATH')
     return platform === 'win32' && isBatchFile(executable)
@@ -117,7 +171,7 @@ export function resolveInvocation(program, args, environment = process.env, plat
     : { command: resolved, args: [...args] }
 }
 
-function canonicalPath(path) {
+function canonicalPath(path: string): string {
   try {
     return realpathSync.native(resolve(path))
   } catch {
@@ -125,7 +179,7 @@ function canonicalPath(path) {
   }
 }
 
-export function isDirectRun(importMetaUrl, argv = process.argv) {
+export function isDirectRun(importMetaUrl: string, argv: readonly string[] = process.argv): boolean {
   const entry = argv[1]
   if (entry === undefined) return false
   const self = canonicalPath(fileURLToPath(importMetaUrl))
@@ -133,7 +187,7 @@ export function isDirectRun(importMetaUrl, argv = process.argv) {
   return process.platform === 'win32' ? self.toLowerCase() === target.toLowerCase() : self === target
 }
 
-function readBounded(path) {
+function readBounded(path: string): string {
   try {
     const { size } = statSync(path)
     const buffer = Buffer.alloc(Math.min(size, MAX_CAPTURE_BYTES))
@@ -150,7 +204,7 @@ function readBounded(path) {
   }
 }
 
-function killProcessTree(child) {
+function killProcessTree(child: ChildProcess): void {
   if (child.pid === undefined) return
   if (process.platform === 'win32') {
     spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], {
@@ -170,7 +224,27 @@ function killProcessTree(child) {
   }
 }
 
-const delay = milliseconds => new Promise(resolvePromise => { setTimeout(resolvePromise, milliseconds) })
+async function awaitWithDeadline(
+  completion: Promise<CommandOutcome>,
+  timeoutMs: number,
+  child: ChildProcess,
+): Promise<{ readonly outcome: CommandOutcome; readonly timedOut: boolean }> {
+  let timedOut = false
+  const deadline = Promise.withResolvers<CommandOutcome>()
+  const timer = setTimeout(() => {
+    timedOut = true
+    killProcessTree(child)
+    deadline.resolve({ status: null, signal: 'SIGKILL' })
+  }, timeoutMs)
+  const outcome = await Promise.race([completion, deadline.promise])
+  clearTimeout(timer)
+  if (timedOut) {
+    const grace = Promise.withResolvers<void>()
+    setTimeout(grace.resolve, CLOSE_GRACE_MS)
+    await Promise.race([completion, grace.promise])
+  }
+  return { outcome, timedOut }
+}
 
 /**
  * Run one argv-array command with captured stdio and a hard deadline.
@@ -178,7 +252,7 @@ const delay = milliseconds => new Promise(resolvePromise => { setTimeout(resolve
  */
 export async function runCommand({
   program, args = [], cwd, timeoutMs = DEFAULT_TIMEOUT_MS, env = process.env,
-}) {
+}: RunCommandOptions): Promise<CommandResult> {
   const invocation = resolveInvocation(program, args, env)
   const captureRoot = mkdtempSync(join(realpathSync.native(tmpdir()), 'dsh-legion-harness-'))
   const stdoutPath = join(captureRoot, 'stdout.log')
@@ -186,7 +260,7 @@ export async function runCommand({
   const stdoutDescriptor = openSync(stdoutPath, 'w')
   const stderrDescriptor = openSync(stderrPath, 'w')
   const startedAt = Date.now()
-  let child
+  let child: ChildProcess
   try {
     child = spawn(invocation.command, invocation.args, {
       cwd,
@@ -202,28 +276,13 @@ export async function runCommand({
     closeSync(stderrDescriptor)
   }
 
-  const completion = new Promise(resolvePromise => {
-    child.once('error', error => { resolvePromise({ error }) })
-    child.once('close', (status, signal) => { resolvePromise({ status, signal }) })
-  })
+  const completion = Promise.withResolvers<CommandOutcome>()
+  child.once('error', (error: Error) => { completion.resolve({ error }) })
+  child.once('close', (status, signal) => { completion.resolve({ status, signal }) })
 
-  let timedOut = false
-  let outcome
-  if (timeoutMs > 0) {
-    let timer
-    const deadline = new Promise(resolvePromise => {
-      timer = setTimeout(() => {
-        timedOut = true
-        killProcessTree(child)
-        resolvePromise({ status: null, signal: 'SIGKILL' })
-      }, timeoutMs)
-    })
-    outcome = await Promise.race([completion, deadline])
-    clearTimeout(timer)
-    if (timedOut) await Promise.race([completion, delay(CLOSE_GRACE_MS)])
-  } else {
-    outcome = await completion
-  }
+  const { outcome, timedOut } = timeoutMs > 0
+    ? await awaitWithDeadline(completion.promise, timeoutMs, child)
+    : { outcome: await completion.promise, timedOut: false }
 
   const stdout = readBounded(stdoutPath)
   const stderr = readBounded(stderrPath)
@@ -233,9 +292,9 @@ export async function runCommand({
     // A still-terminating grandchild can keep the capture files busy; leaking a temp dir is harmless.
   }
   return {
-    status: outcome.status ?? null,
-    signal: outcome.signal ?? null,
-    error: outcome.error,
+    status: 'status' in outcome ? outcome.status : null,
+    signal: 'status' in outcome ? outcome.signal : null,
+    error: 'error' in outcome ? outcome.error : undefined,
     timedOut,
     durationMs: Date.now() - startedAt,
     stdout,
@@ -244,14 +303,14 @@ export async function runCommand({
   }
 }
 
-export function formatDuration(milliseconds) {
+export function formatDuration(milliseconds: number): string {
   return `${(milliseconds / 1000).toFixed(1)}s`
 }
 
 /** Keep the first lines/chars of a failure block so one noisy check cannot bury the verdict. */
-export function boundText(text, maxLines, maxChars) {
+export function boundText(text: string, maxLines: number, maxChars: number): string {
   const lines = normalizeNewlines(text).split('\n')
-  while (lines.length > 0 && lines.at(-1).trim() === '') lines.pop()
+  while (lines.length > 0 && lines[lines.length - 1]?.trim() === '') lines.pop()
   let rendered = lines.slice(0, maxLines).join('\n')
   if (rendered.length > maxChars) rendered = `${rendered.slice(0, maxChars)}\n[output truncated]`
   else if (lines.length > maxLines) rendered = `${rendered}\n[output truncated]`

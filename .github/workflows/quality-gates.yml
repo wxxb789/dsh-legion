@@ -69,6 +69,9 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: pnpm
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
       - id: dsh-test-source
         run: >-
           node -e "require('node:fs').appendFileSync(process.env.GITHUB_OUTPUT, 'tag=dsh-v' + require('./contracts/compatibility.json').latestTestedDshVersion + '\n')"
@@ -128,6 +131,9 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: pnpm
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
       - if: inputs.dsh-source-artifact == ''
         run: pnpm install --frozen-lockfile --registry=${{ env.DSH_REGISTRY }}
       - if: inputs.dsh-source-artifact != ''

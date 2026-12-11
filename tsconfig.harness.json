@@ -1,0 +1,15 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "composite": false,
+    "incremental": false,
+    "declaration": false,
+    "declarationMap": false,
+    "sourceMap": false,
+    "noEmit": true,
+    "rewriteRelativeImportExtensions": false,
+    "types": ["node", "bun"],
+    "tsBuildInfoFile": ".tmp/tsbuild/harness.tsbuildinfo"
+  },
+  "include": [".harness/**/*.ts"]
+}

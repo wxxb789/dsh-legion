@@ -1,57 +1,86 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
-import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { test } from 'bun:test'
 import yaml from 'js-yaml'
-import { registry } from '../checks/registry.mjs'
+import { registry } from '../checks/registry.ts'
+import { parsePackageManifest } from '../lib/manifest.ts'
 
-const root = resolve(import.meta.dirname, '../..')
+const root = resolve(fileURLToPath(new URL('../..', import.meta.url)))
 const workflowPath = join(root, '.github', 'workflows', 'quality-gates.yml')
 // Each CI group is proved by exactly one job; JOB_GROUPS is pinned to registry.ciGroups below.
-const JOB_GROUPS = [['quality', 'quality'], ['compatibility', 'compat']]
+const JOB_GROUPS: readonly (readonly [string, string])[] = [['quality', 'quality'], ['compatibility', 'compat']]
 const ALIAS = /^pnpm run check\b/u
 const COMMAND_SEPARATOR = /\s*(?:&&|\|\||;|\r?\n)\s*/u
 
-/** Split one `run:` block into the commands a shell would execute. */
-function commandSegments(run) {
-  return String(run).split(COMMAND_SEPARATOR).map(segment => segment.trim()).filter(Boolean)
+interface WorkflowStep {
+  if?: unknown
+  'continue-on-error'?: unknown
+  run?: unknown
+  uses?: unknown
 }
 
-function normalizedFlag(value) {
+interface WorkflowJob {
+  if?: unknown
+  'continue-on-error'?: unknown
+  steps?: WorkflowStep[]
+}
+
+interface WorkflowDocument {
+  on?: { workflow_call?: { inputs?: Record<string, unknown> } }
+  jobs: Record<string, WorkflowJob>
+}
+
+/** Split one `run:` block into the commands a shell would execute. */
+function commandSegments(run: string): string[] {
+  return run.split(COMMAND_SEPARATOR).map(segment => segment.trim()).filter(Boolean)
+}
+
+function normalizedFlag(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined
   const compact = value.trim().replace(/\s+/gu, '').toLowerCase()
   return compact.replace(/^(['"])(.*)\1$/u, '$2')
 }
 
-function isDisabled(condition) {
+function isDisabled(condition: unknown): boolean {
   if (condition === false) return true
   const flag = normalizedFlag(condition)
   return flag === 'false' || flag === '${{false}}'
 }
 
-function isTruthy(flag) {
+function isTruthy(flag: unknown): boolean {
   if (flag === true) return true
   const normalized = normalizedFlag(flag)
   return normalized === 'true' || normalized === '${{true}}'
 }
 
-const groupPattern = group => new RegExp(`--group(?:=|\\s+)${group}(?:\\s|$)`, 'u')
+const groupPattern = (group: string): RegExp => new RegExp(`--group(?:=|\\s+)${group}(?:\\s|$)`, 'u')
 
-const jobSegments = job => (job.steps ?? [])
-  .filter(step => typeof step.run === 'string')
-  .flatMap(step => commandSegments(step.run))
+const jobSegments = (job: WorkflowJob): string[] => (job.steps ?? [])
+  .flatMap(step => typeof step.run === 'string' ? commandSegments(step.run) : [])
+
+function job(workflow: WorkflowDocument, id: string): WorkflowJob {
+  const value = workflow.jobs[id]
+  assert.ok(value !== undefined, `workflow job ${id} must exist`)
+  return value
+}
+
+function qualitySteps(workflow: WorkflowDocument): WorkflowStep[] {
+  return job(workflow, 'quality').steps ?? []
+}
 
 /**
  * Reject a workflow that can pass while proving nothing: a skipped job or step, a
  * tolerated failure, or a check restated inside a chained or multi-line shell block.
  */
-function workflowViolations(workflow, ciGroups = registry.ciGroups) {
+function workflowViolations(workflow: WorkflowDocument, ciGroups: readonly string[] = registry.ciGroups): string[] {
   const violations = []
-  const jobs = workflow?.jobs ?? {}
-  for (const [jobId, job] of Object.entries(jobs)) {
-    if (isDisabled(job.if)) violations.push(`job ${jobId} is disabled by if: ${JSON.stringify(job.if)}`)
-    if (isTruthy(job['continue-on-error'])) violations.push(`job ${jobId} sets continue-on-error`)
-    for (const [index, step] of (job.steps ?? []).entries()) {
+  const jobs = workflow.jobs
+  for (const [jobId, entry] of Object.entries(jobs)) {
+    if (isDisabled(entry.if)) violations.push(`job ${jobId} is disabled by if: ${JSON.stringify(entry.if)}`)
+    if (isTruthy(entry['continue-on-error'])) violations.push(`job ${jobId} sets continue-on-error`)
+    for (const [index, step] of (entry.steps ?? []).entries()) {
       const label = `${jobId} step ${index + 1}`
       if (isDisabled(step.if)) violations.push(`${label} is disabled by if: ${JSON.stringify(step.if)}`)
       if (isTruthy(step['continue-on-error'])) violations.push(`${label} sets continue-on-error`)
@@ -67,14 +96,14 @@ function workflowViolations(workflow, ciGroups = registry.ciGroups) {
       }
     }
   }
-  const allSegments = Object.values(jobs).flatMap(job => jobSegments(job))
+  const allSegments = Object.values(jobs).flatMap(jobEntry => jobSegments(jobEntry))
   for (const [jobId, group] of JOB_GROUPS) {
-    const job = jobs[jobId]
-    if (job === undefined) {
+    const entry = jobs[jobId]
+    if (entry === undefined) {
       violations.push(`missing job ${jobId}`)
       continue
     }
-    const aliases = jobSegments(job).filter(segment => ALIAS.test(segment))
+    const aliases = jobSegments(entry).filter(segment => ALIAS.test(segment))
     if (aliases.length !== 1) {
       violations.push(`job ${jobId} must invoke the harness alias exactly once, found ${aliases.length}`)
     }
@@ -90,8 +119,12 @@ function workflowViolations(workflow, ciGroups = registry.ciGroups) {
   return violations
 }
 
-async function loadWorkflow() {
-  return yaml.load(await readFile(workflowPath, 'utf8'))
+async function loadWorkflow(): Promise<WorkflowDocument> {
+  const value: unknown = yaml.load(await readFile(workflowPath, 'utf8'))
+  assert.ok(typeof value === 'object' && value !== null, 'workflow must be a mapping')
+  const workflow = value as WorkflowDocument
+  assert.ok(typeof workflow.jobs === 'object' && workflow.jobs !== null, 'workflow.jobs must be a mapping')
+  return workflow
 }
 
 test('the committed workflow satisfies every CI parity rule', async () => {
@@ -104,25 +137,25 @@ test('reusable workflow inputs and compatibility artifacts survive the rewrite',
   const inputs = workflow.on?.workflow_call?.inputs ?? {}
   assert.ok(inputs['tarball-artifact'], 'tarball-artifact input must stay declared')
   assert.ok(inputs['dsh-source-artifact'], 'dsh-source-artifact input must stay declared')
-  const steps = workflow.jobs.compatibility.steps
+  const steps = job(workflow, 'compatibility').steps ?? []
   assert.ok(steps.some(step => typeof step.uses === 'string' && step.uses.startsWith('actions/download-artifact@')))
   assert.ok(steps.some(step => typeof step.uses === 'string' && step.uses.startsWith('actions/upload-artifact@')))
 })
 
 test('package.json exposes exactly one check pointer into .harness', async () => {
-  const manifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'))
-  assert.equal(manifest.scripts.check, 'node .harness/check.mjs')
-  assert.ok(!manifest.scripts.check.includes('&&'))
+  const manifest = parsePackageManifest(await readFile(join(root, 'package.json'), 'utf8'))
+  const checkScript = manifest.scripts.check
+  assert.ok(checkScript !== undefined, 'package.json must expose a check script')
+  assert.equal(checkScript, 'bun run .harness/check.ts')
+  assert.ok(!checkScript.includes('&&'))
 })
 
-const qualitySteps = workflow => workflow.jobs.quality.steps
-
-const mutations = [
-  ['a job disabled with if: false', workflow => { workflow.jobs.quality.if = false }, /job quality is disabled/u],
+const mutations: readonly (readonly [string, (workflow: WorkflowDocument) => void, RegExp])[] = [
+  ['a job disabled with if: false', workflow => { job(workflow, 'quality').if = false }, /job quality is disabled/u],
   ['a job disabled with an if expression', workflow => {
-    workflow.jobs.quality.if = '${{ false }}'
+    job(workflow, 'quality').if = '${{ false }}'
   }, /job quality is disabled/u],
-  ['a job disabled with a quoted false', workflow => { workflow.jobs.quality.if = 'false' }, /job quality is disabled/u],
+  ['a job disabled with a quoted false', workflow => { job(workflow, 'quality').if = 'false' }, /job quality is disabled/u],
   ['a step disabled with if: false', workflow => {
     qualitySteps(workflow).push({ if: false, run: 'echo skipped' })
   }, /quality step \d+ is disabled/u],
@@ -130,13 +163,13 @@ const mutations = [
     qualitySteps(workflow).push({ if: '${{ false }}', run: 'echo skipped' })
   }, /quality step \d+ is disabled/u],
   ['a job that tolerates failure', workflow => {
-    workflow.jobs.quality['continue-on-error'] = true
+    job(workflow, 'quality')['continue-on-error'] = true
   }, /job quality sets continue-on-error/u],
   ['a job that tolerates failure through a string', workflow => {
-    workflow.jobs.quality['continue-on-error'] = 'true'
+    job(workflow, 'quality')['continue-on-error'] = 'true'
   }, /job quality sets continue-on-error/u],
   ['a job that tolerates failure through an expression', workflow => {
-    workflow.jobs.quality['continue-on-error'] = '${{ true }}'
+    job(workflow, 'quality')['continue-on-error'] = '${{ true }}'
   }, /job quality sets continue-on-error/u],
   ['a step that tolerates failure', workflow => {
     qualitySteps(workflow).push({ 'continue-on-error': true, run: 'pnpm exec true' })
@@ -161,13 +194,15 @@ const mutations = [
   }, /must invoke the harness alias exactly once, found 2/u],
   ['an alias that selects the wrong group', workflow => {
     const aliasStep = qualitySteps(workflow).find(step => typeof step.run === 'string' && ALIAS.test(step.run))
+    assert.ok(aliasStep !== undefined, 'quality job must invoke the harness alias')
     aliasStep.run = 'pnpm run check --group compat'
   }, /alias does not select --group quality/u],
   ['a literal -- forwarded to pnpm', workflow => {
     const aliasStep = qualitySteps(workflow).find(step => typeof step.run === 'string' && ALIAS.test(step.run))
+    assert.ok(aliasStep !== undefined, 'quality job must invoke the harness alias')
     aliasStep.run = 'pnpm run check -- --group quality'
   }, /forwards a literal -- to pnpm/u],
-  ['a deleted CI job', workflow => { delete workflow.jobs.compatibility }, /missing job compatibility/u],
+  ['a deleted CI job', workflow => { Reflect.deleteProperty(workflow.jobs, 'compatibility') }, /missing job compatibility/u],
 ]
 
 for (const [name, mutate, pattern] of mutations) {
@@ -182,7 +217,7 @@ for (const [name, mutate, pattern] of mutations) {
 
 test('CI parity ignores expressions that are not literal false or true', async () => {
   const workflow = await loadWorkflow()
-  workflow.jobs.quality.if = "inputs.dsh-source-artifact == '' && !cancelled()"
+  job(workflow, 'quality').if = "inputs.dsh-source-artifact == '' && !cancelled()"
   qualitySteps(workflow).push({ if: "inputs.dsh-source-artifact == ''", run: 'pnpm exec true' })
   qualitySteps(workflow).push({ 'continue-on-error': "${{ inputs.tarball-artifact != '' }}", run: 'pnpm exec true' })
   assert.deepEqual(workflowViolations(workflow), [])

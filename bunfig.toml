@@ -1,0 +1,4 @@
+# Only the harness self-tests run under `bun test`; the product suites stay on vitest.
+[test]
+root = "./.harness"
+preload = ["./.harness/tests/preload.ts"]

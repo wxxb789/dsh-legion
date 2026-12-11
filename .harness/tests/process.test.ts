@@ -2,15 +2,15 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import test from 'node:test'
 import { pathToFileURL } from 'node:url'
+import { test } from 'bun:test'
 import {
   findExecutable, isDirectRun, normalizeNewlines, resolveInvocation, runCommand,
-} from '../lib/process.mjs'
+} from '../lib/process.ts'
 
 const METACHARACTERS = ['&', '|', '<', '>', '^', '%', '!', '"', '(', ')', '\r', '\n', '\0']
 
-async function withTemporaryDirectory(body) {
+async function withTemporaryDirectory<T>(body: (directory: string) => T | Promise<T>): Promise<T> {
   const directory = mkdtempSync(join(tmpdir(), 'dsh-legion-process-'))
   try {
     return await body(directory)
@@ -19,7 +19,7 @@ async function withTemporaryDirectory(body) {
   }
 }
 
-function writeWindowsFixtures(directory) {
+function writeWindowsFixtures(directory: string): void {
   // Lowercase names match a lowercase PATHEXT, so the fixtures also resolve on case-sensitive Linux CI.
   writeFileSync(join(directory, 'tool'), '#!/bin/sh\nexit 0\n')
   writeFileSync(join(directory, 'tool.cmd'), '@echo off\r\nexit /b 0\r\n')
@@ -157,7 +157,9 @@ test('resolveInvocation propagates a custom env into PATH and native resolution'
   })
 })
 
-test('a safe .cmd fixture executes end to end', { skip: process.platform !== 'win32' }, async () => {
+const windowsTest = process.platform === 'win32' ? test : test.skip
+
+windowsTest('a safe .cmd fixture executes end to end', async () => {
   await withTemporaryDirectory(async directory => {
     const script = join(directory, 'echo-args.cmd')
     writeFileSync(script, '@echo off\r\necho ARGS:%*\r\n')
