@@ -3,14 +3,17 @@ import { execFileSync } from 'node:child_process'
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { eolViolations } from '../checks/eol.mjs'
-import { normalizeNewlines, runCommand } from '../lib/process.mjs'
+import { test } from 'bun:test'
+import { eolViolations } from '../checks/eol.ts'
+import { normalizeNewlines, runCommand } from '../lib/process.ts'
 
-const checkPath = fileURLToPath(new URL('../checks/eol.mjs', import.meta.url))
+const checkPath = fileURLToPath(new URL('../checks/eol.ts', import.meta.url))
 
-async function withTemporaryDirectory(prefix, body) {
+async function withTemporaryDirectory<T>(
+  prefix: string,
+  body: (directory: string) => T | Promise<T>,
+): Promise<T> {
   const directory = realpathSync.native(mkdtempSync(join(realpathSync.native(tmpdir()), prefix)))
   try {
     return await body(directory)
@@ -19,12 +22,16 @@ async function withTemporaryDirectory(prefix, body) {
   }
 }
 
-function withTemporaryRepository(body) {
+async function withTemporaryRepository<T>(
+  body: (directory: string, git: (...args: string[]) => void) => Promise<T>,
+): Promise<T> {
   return withTemporaryDirectory('dsh-legion-eol-', async directory => {
     // core.autocrlf=false keeps the fixture bytes in the index; the host default must not rewrite them.
-    const git = (...args) => execFileSync('git', ['-c', 'core.autocrlf=false', ...args], {
-      cwd: directory, shell: false, stdio: 'ignore',
-    })
+    const git = (...args: string[]): void => {
+      execFileSync('git', ['-c', 'core.autocrlf=false', ...args], {
+        cwd: directory, shell: false, stdio: 'ignore',
+      })
+    }
     git('init', '--quiet')
     return body(directory, git)
   })

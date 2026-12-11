@@ -1,22 +1,52 @@
-import { DEFAULT_TIMEOUT_MS, boundText, formatDuration, runCommand } from './process.mjs'
+import { DEFAULT_TIMEOUT_MS, boundText, formatDuration, runCommand } from './process.ts'
+import type { CommandResult } from './process.ts'
+import type {
+  CheckContext, CheckInvocation, CheckResult, CheckStatus, HarnessCheck, HarnessRegistry,
+} from './types.ts'
 
-const STATUSES = new Set(['PASS', 'FAIL', 'SKIP', 'BOUNDARY'])
 const FAILURE_LINE_LIMIT = 40
 const FAILURE_CHAR_LIMIT = 8_000
 const TOTAL_FAILURE_LINE_LIMIT = 200
 const TOTAL_FAILURE_CHAR_LIMIT = 20_000
 
-export class UsageError extends Error {}
-
-export function usageText(registry) {
-  return `usage: node .harness/check.mjs [--group <${Object.keys(registry.groups).join('|')}>] [--list] [--json]`
+export interface HarnessOptions {
+  group: string
+  json: boolean
+  list: boolean
 }
 
-export function parseArguments(argv, registry) {
-  const options = { group: registry.defaultGroup, json: false, list: false }
+export interface WritableSink {
+  write(chunk: string): unknown
+}
+
+export interface RunHarnessOptions {
+  readonly registry: HarnessRegistry
+  readonly root: string
+  readonly argv?: readonly string[]
+  readonly env?: NodeJS.ProcessEnv
+  readonly stdout?: WritableSink
+  readonly stderr?: WritableSink
+}
+
+export interface HarnessOutcome {
+  readonly code: number
+  readonly ok: boolean
+  readonly partial: readonly string[]
+  readonly results: readonly CheckResult[]
+}
+
+export class UsageError extends Error {}
+
+export function usageText(registry: HarnessRegistry): string {
+  return `usage: bun run .harness/check.ts [--group <${Object.keys(registry.groups).join('|')}>] [--list] [--json]`
+}
+
+export function parseArguments(argv: readonly string[], registry: HarnessRegistry): HarnessOptions {
+  const options: HarnessOptions = { group: registry.defaultGroup, json: false, list: false }
   let groupGiven = false
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index]
+    if (argument === undefined) break
     if (argument === '--json') {
       options.json = true
     } else if (argument === '--list') {
@@ -42,7 +72,7 @@ export function parseArguments(argv, registry) {
   return options
 }
 
-export function listText(registry) {
+export function listText(registry: HarnessRegistry): string {
   const lines = [`${registry.title} checks`, '']
   for (const [group, ids] of Object.entries(registry.groups)) {
     const marker = group === registry.defaultGroup ? ' (default)' : ''
@@ -58,7 +88,25 @@ export function listText(registry) {
   return lines.join('\n')
 }
 
-function failureDetail(result) {
+function checkResult(
+  check: HarnessCheck,
+  status: CheckStatus,
+  detail: string,
+  output: string,
+  startedAt: number,
+): CheckResult {
+  return {
+    id: check.id,
+    title: check.title,
+    required: check.optional !== true,
+    status,
+    detail,
+    output,
+    ms: Date.now() - startedAt,
+  }
+}
+
+function failureDetail(result: CommandResult): string {
   if (result.timedOut) return 'timed out'
   if (result.error !== undefined) return `spawn failed: ${result.error.message}`
   const firstLine = `${result.stderr}\n${result.stdout}`
@@ -69,55 +117,17 @@ function failureDetail(result) {
   return `exit ${String(result.status)}: ${summary}`
 }
 
-async function executeCheck(check, context) {
+async function executeCheck(check: HarnessCheck, context: CheckContext): Promise<CheckResult> {
   const startedAt = Date.now()
-  let invocation
+  let invocation: CheckInvocation
   try {
     invocation = await check.command(context)
   } catch (error) {
-    return {
-      id: check.id,
-      title: check.title,
-      required: check.optional !== true,
-      status: 'FAIL',
-      detail: `check configuration failed: ${error.message}`,
-      output: '',
-      ms: Date.now() - startedAt,
-    }
+    const message = error instanceof Error ? error.message : String(error)
+    return checkResult(check, 'FAIL', `check configuration failed: ${message}`, '', startedAt)
   }
-  if (invocation?.skip !== undefined) {
-    return {
-      id: check.id,
-      title: check.title,
-      required: check.optional !== true,
-      status: 'SKIP',
-      detail: String(invocation.skip),
-      output: '',
-      ms: Date.now() - startedAt,
-    }
-  }
-  if (invocation?.boundary !== undefined) {
-    return {
-      id: check.id,
-      title: check.title,
-      required: check.optional !== true,
-      status: 'BOUNDARY',
-      detail: String(invocation.boundary),
-      output: '',
-      ms: Date.now() - startedAt,
-    }
-  }
-  if (typeof invocation?.program !== 'string') {
-    return {
-      id: check.id,
-      title: check.title,
-      required: check.optional !== true,
-      status: 'FAIL',
-      detail: 'check returned no command',
-      output: '',
-      ms: Date.now() - startedAt,
-    }
-  }
+  if ('skip' in invocation) return checkResult(check, 'SKIP', invocation.skip, '', startedAt)
+  if ('boundary' in invocation) return checkResult(check, 'BOUNDARY', invocation.boundary, '', startedAt)
   const result = await runCommand({
     program: invocation.program,
     args: invocation.args ?? [],
@@ -126,18 +136,16 @@ async function executeCheck(check, context) {
     env: invocation.env ?? context.env,
   })
   const passed = !result.timedOut && result.error === undefined && result.status === 0
-  return {
-    id: check.id,
-    title: check.title,
-    required: check.optional !== true,
-    status: passed ? 'PASS' : 'FAIL',
-    detail: passed ? 'exit 0' : failureDetail(result),
-    output: passed ? '' : `${result.stdout}\n${result.stderr}`,
-    ms: Date.now() - startedAt,
-  }
+  return checkResult(
+    check,
+    passed ? 'PASS' : 'FAIL',
+    passed ? 'exit 0' : failureDetail(result),
+    passed ? '' : `${result.stdout}\n${result.stderr}`,
+    startedAt,
+  )
 }
 
-function boundedFailureBlocks(results) {
+function boundedFailureBlocks(results: readonly CheckResult[]): string[] {
   const blocks = []
   let usedLines = 0
   let usedChars = 0
@@ -158,7 +166,14 @@ function boundedFailureBlocks(results) {
   return blocks.flat()
 }
 
-function renderHuman(registry, options, results, partial, executed, ok) {
+function renderHuman(
+  registry: HarnessRegistry,
+  options: HarnessOptions,
+  results: readonly CheckResult[],
+  partial: readonly string[],
+  executed: number,
+  ok: boolean,
+): string {
   const lines = [`== ${registry.title} (group: ${options.group})`]
   for (const result of results) {
     lines.push(`${result.status.padEnd(5)} ${result.title} (${result.detail}) [${formatDuration(result.ms)}]`)
@@ -171,7 +186,7 @@ function renderHuman(registry, options, results, partial, executed, ok) {
   for (const result of [...results].sort((left, right) => right.ms - left.ms)) {
     lines.push(`  ${formatDuration(result.ms).padStart(6)}  ${result.id}`)
   }
-  const count = status => results.filter(result => result.status === status).length
+  const count = (status: CheckStatus): number => results.filter(result => result.status === status).length
   lines.push(
     `${count('PASS')} passed, ${count('FAIL')} failed, ${count('SKIP')} skipped, ${count('BOUNDARY')} boundary`,
   )
@@ -181,14 +196,14 @@ function renderHuman(registry, options, results, partial, executed, ok) {
   return `${lines.join('\n')}\n`
 }
 
-function renderJson(results, partial, ok) {
+function renderJson(results: readonly CheckResult[], partial: readonly string[], ok: boolean): string {
   const payload = {
     schema_version: 1,
     ok,
     partial,
     checks: results.map(result => ({
       id: result.id,
-      status: STATUSES.has(result.status) ? result.status : 'FAIL',
+      status: result.status,
       detail: result.detail,
       ms: Math.round(result.ms),
     })),
@@ -198,8 +213,8 @@ function renderJson(results, partial, ok) {
 
 export async function runHarness({
   registry, root, argv = [], env = process.env, stdout = process.stdout, stderr = process.stderr,
-}) {
-  let options
+}: RunHarnessOptions): Promise<HarnessOutcome> {
+  let options: HarnessOptions
   try {
     options = parseArguments(argv, registry)
   } catch (error) {
@@ -212,27 +227,26 @@ export async function runHarness({
     return { code: 0, ok: true, partial: [], results: [] }
   }
 
-  const results = []
-  for (const id of registry.groups[options.group]) {
+  const ids = registry.groups[options.group]
+  if (ids === undefined) throw new Error(`registry group ${options.group} is not defined`)
+  const results: CheckResult[] = []
+  for (const id of ids) {
     const check = registry.checks.find(candidate => candidate.id === id)
     if (check === undefined) throw new Error(`registry group ${options.group} references unknown check ${id}`)
     results.push(await executeCheck(check, { root, env }))
   }
 
-  for (const result of results) {
-    if (result.required && result.status !== 'PASS' && result.status !== 'FAIL') {
-      result.detail = `required check returned ${result.status}: ${result.detail}`
-      result.status = 'FAIL'
-    }
-  }
-  const partial = results
+  const normalized = results.map(result => result.required && result.status !== 'PASS' && result.status !== 'FAIL'
+    ? { ...result, status: 'FAIL' as const, detail: `required check returned ${result.status}: ${result.detail}` }
+    : result)
+  const partial = normalized
     .filter(result => !result.required && (result.status === 'SKIP' || result.status === 'BOUNDARY'))
     .map(result => result.id)
-  const executed = results.filter(result => result.status === 'PASS' || result.status === 'FAIL').length
-  const ok = executed > 0 && !results.some(result => result.status === 'FAIL')
+  const executed = normalized.filter(result => result.status === 'PASS' || result.status === 'FAIL').length
+  const ok = executed > 0 && !normalized.some(result => result.status === 'FAIL')
   const code = ok ? 0 : 1
   stdout.write(options.json
-    ? renderJson(results, partial, ok)
-    : renderHuman(registry, options, results, partial, executed, ok))
-  return { code, ok, partial, results }
+    ? renderJson(normalized, partial, ok)
+    : renderHuman(registry, options, normalized, partial, executed, ok))
+  return { code, ok, partial, results: normalized }
 }

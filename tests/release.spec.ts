@@ -183,7 +183,7 @@ describe('reproducible CI and release contracts', () => {
     expect(workflow).not.toContain('matrix.dsh.version')
     expect(workflow).not.toContain('>=0.1.0-rc.6 <0.2.0')
     expect(workflow).toContain("DSH_LEGION_TARBALL_DIR: ${{ inputs.tarball-artifact != '' && 'package-tarball' || '' }}")
-    expect(readFileSync(join(ROOT, '.harness/checks/registry.mjs'), 'utf8'))
+    expect(readFileSync(join(ROOT, '.harness/checks/registry.ts'), 'utf8'))
       .toContain('test:packed-delegation-supplied')
     expect(workflow).toContain('{ id: win32, os: windows-latest }')
     expect(workflow).toContain('DSH_COMPATIBILITY_RECEIPT')

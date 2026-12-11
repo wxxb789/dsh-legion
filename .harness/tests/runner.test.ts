@@ -2,20 +2,29 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import test from 'node:test'
-import { registry } from '../checks/registry.mjs'
-import { runCommand } from '../lib/process.mjs'
-import { parseArguments, runHarness } from '../lib/runner.mjs'
+import { fileURLToPath } from 'node:url'
+import { test } from 'bun:test'
+import { registry } from '../checks/registry.ts'
+import { runCommand } from '../lib/process.ts'
+import { parseArguments, runHarness } from '../lib/runner.ts'
+import type { HarnessOutcome, WritableSink } from '../lib/runner.ts'
+import type {
+  CheckInvocation, CheckResult, HarnessCheck, HarnessRegistry,
+} from '../lib/types.ts'
 
-const root = resolve(import.meta.dirname, '../..')
-const entrypoint = join(root, '.harness', 'check.mjs')
-const fixtureCli = join(import.meta.dirname, 'fixtures', 'cli.mjs')
+const root = resolve(fileURLToPath(new URL('../..', import.meta.url)))
+const entrypoint = join(root, '.harness', 'check.ts')
+const fixtureCli = fileURLToPath(new URL('./fixtures/cli.ts', import.meta.url))
 
-function collector() {
-  return { text: '', write(chunk) { this.text += String(chunk); return true } }
+interface Collector extends WritableSink {
+  text: string
 }
 
-function fixtureRegistry(checks) {
+function collector(): Collector {
+  return { text: '', write(chunk: string) { this.text += chunk; return true } }
+}
+
+function fixtureRegistry(checks: readonly HarnessCheck[]): HarnessRegistry {
   return {
     title: 'fixture harness',
     checks,
@@ -25,24 +34,56 @@ function fixtureRegistry(checks) {
   }
 }
 
-const nodeCommand = source => () => ({ program: process.execPath, args: ['-e', source] })
+function nodeCommand(source: string): () => CheckInvocation {
+  return () => ({ program: process.execPath, args: ['-e', source] })
+}
 
-async function runFixture(checks, argv = []) {
+type FixtureOutcome = HarnessOutcome & { readonly stdout: string; readonly stderr: string }
+
+async function runFixture(checks: readonly HarnessCheck[], argv: readonly string[] = []): Promise<FixtureOutcome> {
   const stdout = collector()
   const stderr = collector()
   const outcome = await runHarness({ registry: fixtureRegistry(checks), root, argv, stdout, stderr })
   return { ...outcome, stdout: stdout.text, stderr: stderr.text }
 }
 
+function singleResult(outcome: HarnessOutcome): CheckResult {
+  const [result] = outcome.results
+  assert.ok(result !== undefined, 'expected exactly one check result')
+  return result
+}
+
+interface JsonCheckPayload {
+  readonly id: string
+  readonly status: string
+  readonly detail: string
+  readonly ms: number
+}
+
+interface JsonPayload {
+  readonly schema_version: number
+  readonly ok: boolean
+  readonly partial: readonly string[]
+  readonly checks: readonly JsonCheckPayload[]
+}
+
+function parseJsonPayload(text: string): JsonPayload {
+  const value: unknown = JSON.parse(text)
+  assert.ok(typeof value === 'object' && value !== null, 'harness JSON must be an object')
+  const payload = value as Partial<JsonPayload>
+  assert.ok(Array.isArray(payload.checks), 'harness JSON must include a checks array')
+  return payload as JsonPayload
+}
+
 test('registry keeps CI groups separate from the full-only benchmark', () => {
   assert.equal(registry.defaultGroup, 'quality')
   assert.deepEqual(registry.ciGroups, ['quality', 'compat'])
-  assert.ok(registry.groups.quality.includes('typecheck'))
-  assert.ok(registry.groups.compat.includes('packed-delegation'))
-  assert.ok(!registry.groups.quality.includes('benchmark-protocol'))
-  assert.ok(!registry.groups.compat.includes('benchmark-protocol'))
-  assert.ok(registry.groups.full.includes('benchmark-protocol'))
-  assert.equal(registry.groups.full.length, registry.checks.length)
+  assert.ok(registry.groups.quality?.includes('typecheck'))
+  assert.ok(registry.groups.compat?.includes('packed-delegation'))
+  assert.ok(!registry.groups.quality?.includes('benchmark-protocol'))
+  assert.ok(!registry.groups.compat?.includes('benchmark-protocol'))
+  assert.ok(registry.groups.full?.includes('benchmark-protocol'))
+  assert.equal(registry.groups.full?.length, registry.checks.length)
 })
 
 test('--list resolves the repository from the root, a subdirectory, and $TEMP', async () => {
@@ -70,7 +111,7 @@ test('unknown groups and flags exit 2 with usage', async () => {
       program: process.execPath, args: [entrypoint, ...argv], cwd: root, timeoutMs: 60_000,
     })
     assert.equal(result.status, 2, `${argv.join(' ')}: ${result.stderr}`)
-    assert.match(result.stderr, /usage: node \.harness\/check\.mjs/u)
+    assert.match(result.stderr, /usage: bun run \.harness\/check\.ts/u)
   }
 })
 
@@ -86,7 +127,7 @@ test('conflicting and repeated flags exit 2 with usage', async () => {
       program: process.execPath, args: [entrypoint, ...argv], cwd: root, timeoutMs: 60_000,
     })
     assert.equal(result.status, 2, `${argv.join(' ')}: ${result.stderr}`)
-    assert.match(result.stderr, /usage: node \.harness\/check\.mjs/u)
+    assert.match(result.stderr, /usage: bun run \.harness\/check\.ts/u)
   }
 })
 
@@ -100,12 +141,13 @@ test('parseArguments rejects conflicting flags before resolving the group', () =
 
 test('profile-install declares offline as a boundary, never a silent skip', async () => {
   const check = registry.checks.find(candidate => candidate.id === 'profile-install')
-  assert.ok(check, 'profile-install must stay registered')
+  assert.ok(check !== undefined, 'profile-install must stay registered')
   assert.equal(check.optional, true)
   const offline = await check.command({ root, env: { DSH_LEGION_OFFLINE: '1' } })
-  assert.equal(offline.skip, undefined)
+  assert.ok('boundary' in offline, 'offline must not be reported as a skip')
   assert.match(offline.boundary, /registry cannot be queried/u)
   const sourceInstall = await check.command({ root, env: { DSH_LEGION_SOURCE_INSTALL: '1' } })
+  assert.ok('skip' in sourceInstall, 'a source install must skip the registry profile install')
   assert.match(sourceInstall.skip, /not applicable/u)
 })
 
@@ -118,15 +160,17 @@ test('--json emits the pinned schema and a failing exit code', async () => {
     timeoutMs: 60_000,
   })
   assert.equal(result.status, 1, result.stderr)
-  const payload = JSON.parse(result.stdout)
+  const payload = parseJsonPayload(result.stdout)
   assert.deepEqual(Object.keys(payload).sort(), ['checks', 'ok', 'partial', 'schema_version'])
   assert.equal(payload.schema_version, 1)
   assert.equal(payload.ok, false)
   assert.deepEqual(payload.partial, [])
   assert.equal(payload.checks.length, 1)
-  assert.deepEqual(Object.keys(payload.checks[0]).sort(), ['detail', 'id', 'ms', 'status'])
-  assert.equal(payload.checks[0].status, 'FAIL')
-  assert.equal(typeof payload.checks[0].ms, 'number')
+  const [first] = payload.checks
+  assert.ok(first !== undefined, 'expected one check in the JSON payload')
+  assert.deepEqual(Object.keys(first).sort(), ['detail', 'id', 'ms', 'status'])
+  assert.equal(first.status, 'FAIL')
+  assert.equal(typeof first.ms, 'number')
 })
 
 test('an optional skip reports a partial pass', async () => {
@@ -144,7 +188,7 @@ test('a required skip fails closed', async () => {
     { id: 'required-skip', title: 'fixture required skip', command: () => ({ skip: 'tool not installed' }) },
   ])
   assert.equal(outcome.code, 1)
-  assert.equal(outcome.results[0].status, 'FAIL')
+  assert.equal(singleResult(outcome).status, 'FAIL')
   assert.match(outcome.stdout, /required check returned SKIP/u)
   assert.match(outcome.stdout, /GATE: FAIL/u)
 })
@@ -162,7 +206,7 @@ test('an optional boundary is disclosed as partial and a required boundary fails
     { id: 'boundary', title: 'fixture boundary', command: () => ({ boundary: 'Linux-only proof' }) },
   ])
   assert.equal(required.code, 1)
-  assert.equal(required.results[0].status, 'FAIL')
+  assert.equal(singleResult(required).status, 'FAIL')
   assert.match(required.stdout, /required check returned BOUNDARY/u)
 })
 
@@ -184,8 +228,8 @@ test('a failing command is a must-fail negative fixture', async () => {
     },
   ])
   assert.equal(outcome.code, 1)
-  assert.equal(outcome.results[0].status, 'FAIL')
-  assert.match(outcome.results[0].detail, /exit 3/u)
+  assert.equal(singleResult(outcome).status, 'FAIL')
+  assert.match(singleResult(outcome).detail, /exit 3/u)
   assert.match(outcome.stdout, /invariant violated/u)
 })
 
@@ -199,8 +243,8 @@ test('a hung check is killed at its deadline', async () => {
     },
   ])
   assert.equal(outcome.code, 1)
-  assert.equal(outcome.results[0].status, 'FAIL')
-  assert.match(outcome.results[0].detail, /timed out/u)
+  assert.equal(singleResult(outcome).status, 'FAIL')
+  assert.match(singleResult(outcome).detail, /timed out/u)
   assert.ok(Date.now() - startedAt < 15_000)
 })
 
