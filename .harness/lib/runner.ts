@@ -1,13 +1,103 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { DEFAULT_TIMEOUT_MS, boundText, formatDuration, runCommand } from './process.ts'
 import type { CommandResult } from './process.ts'
-import type {
-  CheckContext, CheckInvocation, CheckResult, CheckStatus, HarnessCheck, HarnessRegistry,
-} from './types.ts'
 
 const FAILURE_LINE_LIMIT = 40
 const FAILURE_CHAR_LIMIT = 8_000
 const TOTAL_FAILURE_LINE_LIMIT = 200
 const TOTAL_FAILURE_CHAR_LIMIT = 20_000
+
+export type CheckStatus = 'PASS' | 'FAIL' | 'SKIP' | 'BOUNDARY'
+
+export interface CheckContext {
+  readonly root: string
+  readonly env: NodeJS.ProcessEnv
+}
+
+export interface CommandInvocation {
+  readonly program: string
+  readonly args?: readonly string[]
+  readonly timeoutMs?: number
+  readonly env?: NodeJS.ProcessEnv
+}
+
+export interface DirectOutcome {
+  readonly status: CheckStatus
+  readonly detail: string
+  readonly output?: string
+}
+
+export type CheckInvocation =
+  | CommandInvocation
+  | { readonly skip: string }
+  | { readonly boundary: string }
+  | DirectOutcome
+
+export interface HarnessCheck {
+  readonly id: string
+  readonly title: string
+  readonly optional?: boolean
+  readonly command: (context: CheckContext) => CheckInvocation | Promise<CheckInvocation>
+}
+
+export interface RegistryCheck extends HarnessCheck {
+  readonly groups: readonly string[]
+}
+
+export interface HarnessRegistry {
+  readonly title: string
+  readonly checks: readonly HarnessCheck[]
+  readonly groups: Readonly<Record<string, readonly string[]>>
+  readonly defaultGroup: string
+  readonly ciGroups: readonly string[]
+}
+
+export interface CheckResult {
+  readonly id: string
+  readonly title: string
+  readonly required: boolean
+  readonly status: CheckStatus
+  readonly detail: string
+  readonly output: string
+  readonly ms: number
+}
+
+export interface PackageManifest {
+  readonly version: string
+  readonly scripts: Readonly<Record<string, string>>
+  readonly files: readonly string[]
+}
+
+/** Validate the package.json fields the harness reads instead of trusting a bare cast. */
+export function parsePackageManifest(source: string): PackageManifest {
+  const value: unknown = JSON.parse(source)
+  if (typeof value !== 'object' || value === null) throw new Error('package.json must contain a JSON object')
+  if (!('version' in value) || typeof value.version !== 'string') {
+    throw new Error('package.json version must be a string')
+  }
+  const rawScripts = 'scripts' in value ? value.scripts : undefined
+  if (typeof rawScripts !== 'object' || rawScripts === null || Array.isArray(rawScripts)) {
+    throw new Error('package.json scripts must be an object')
+  }
+  const scripts: Record<string, string> = {}
+  for (const [name, entry] of Object.entries(rawScripts)) {
+    if (typeof entry !== 'string') throw new Error(`package.json script ${name} must be a string`)
+    scripts[name] = entry
+  }
+  const rawFiles = 'files' in value ? value.files : undefined
+  if (!Array.isArray(rawFiles)) throw new Error('package.json files must be an array')
+  const files: string[] = []
+  for (const entry of rawFiles) {
+    if (typeof entry !== 'string') throw new Error('package.json files entries must be strings')
+    files.push(entry)
+  }
+  return { version: value.version, scripts, files }
+}
+
+export function readPackageManifest(root: string): PackageManifest {
+  return parsePackageManifest(readFileSync(join(root, 'package.json'), 'utf8'))
+}
 
 export interface HarnessOptions {
   group: string
@@ -128,6 +218,9 @@ async function executeCheck(check: HarnessCheck, context: CheckContext): Promise
   }
   if ('skip' in invocation) return checkResult(check, 'SKIP', invocation.skip, '', startedAt)
   if ('boundary' in invocation) return checkResult(check, 'BOUNDARY', invocation.boundary, '', startedAt)
+  if ('status' in invocation) {
+    return checkResult(check, invocation.status, invocation.detail, invocation.output ?? '', startedAt)
+  }
   const result = await runCommand({
     program: invocation.program,
     args: invocation.args ?? [],

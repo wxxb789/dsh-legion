@@ -1,7 +1,6 @@
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { runHarness } from '../../lib/runner.ts'
-import type { HarnessCheck, HarnessRegistry } from '../../lib/types.ts'
+import { runHarness, type HarnessCheck, type HarnessRegistry } from '../../lib/runner.ts'
 
 const root = resolve(fileURLToPath(new URL('../../..', import.meta.url)))
 

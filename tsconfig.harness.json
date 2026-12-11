@@ -11,5 +11,5 @@
     "types": ["node", "bun"],
     "tsBuildInfoFile": ".tmp/tsbuild/harness.tsbuildinfo"
   },
-  "include": [".harness/**/*.ts"]
+  "include": [".harness/**/*.ts", ".github/scripts/**/*.ts"]
 }

@@ -2,3 +2,4 @@
 [test]
 root = "./.harness"
 preload = ["./.harness/tests/preload.ts"]
+concurrent = true

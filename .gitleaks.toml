@@ -1,0 +1,10 @@
+title = "dsh-legion gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Test fixtures and lockfiles"
+paths = [
+  '''pnpm-lock\.yaml$''',
+]

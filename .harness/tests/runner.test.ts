@@ -4,13 +4,20 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'bun:test'
-import { registry } from '../checks/registry.ts'
+import { probePublishedPackageVersion, profileInstall, registry } from '../checks/registry.ts'
+import { checkLockfiles, lockfileViolations } from '../checks/lockfile.ts'
+import { checkSecrets } from '../checks/secrets.ts'
 import { runCommand } from '../lib/process.ts'
-import { parseArguments, runHarness } from '../lib/runner.ts'
-import type { HarnessOutcome, WritableSink } from '../lib/runner.ts'
-import type {
-  CheckInvocation, CheckResult, HarnessCheck, HarnessRegistry,
-} from '../lib/types.ts'
+import {
+  parseArguments,
+  runHarness,
+  type CheckInvocation,
+  type CheckResult,
+  type HarnessCheck,
+  type HarnessOutcome,
+  type HarnessRegistry,
+  type WritableSink,
+} from '../lib/runner.ts'
 
 const root = resolve(fileURLToPath(new URL('../..', import.meta.url)))
 const entrypoint = join(root, '.harness', 'check.ts')
@@ -149,6 +156,59 @@ test('profile-install declares offline as a boundary, never a silent skip', asyn
   const sourceInstall = await check.command({ root, env: { DSH_LEGION_SOURCE_INSTALL: '1' } })
   assert.ok('skip' in sourceInstall, 'a source install must skip the registry profile install')
   assert.match(sourceInstall.skip, /not applicable/u)
+})
+
+test('probePublishedPackageVersion classifies 404, HTTP errors, invalid JSON, and network errors', async () => {
+  const ok = await probePublishedPackageVersion('https://registry.example', 'pkg', '1.0.0', async () =>
+    new Response(JSON.stringify({ versions: { '1.0.0': {} } }), { status: 200 }))
+  assert.deepEqual(ok, { state: 'published' })
+
+  const missing404 = await probePublishedPackageVersion('https://registry.example', 'pkg', '1.0.0', async () =>
+    new Response('not found', { status: 404 }))
+  assert.deepEqual(missing404, { state: 'missing' })
+
+  const http503 = await probePublishedPackageVersion('https://registry.example', 'pkg', '1.0.0', async () =>
+    new Response('unavailable', { status: 503 }))
+  assert.equal(http503.state, 'error')
+
+  const badJson = await probePublishedPackageVersion('https://registry.example', 'pkg', '1.0.0', async () =>
+    new Response('{not-json', { status: 200 }))
+  assert.equal(badJson.state, 'error')
+
+  const netErr = await probePublishedPackageVersion('https://registry.example', 'pkg', '1.0.0', async () => {
+    throw new Error('ECONNRESET')
+  })
+  assert.equal(netErr.state, 'error')
+
+  const failedInvocation = await profileInstall(
+    { root, env: { DSH_REGISTRY: 'https://registry.example' } },
+    async () => { throw new Error('ECONNRESET') },
+  )
+  assert.ok('status' in failedInvocation && failedInvocation.status === 'FAIL')
+})
+
+test('lockfile hygiene rejects corporate mirrors, non-npmjs tarballs, and sha1 hashes', () => {
+  assert.equal(checkLockfiles(root).status, 'PASS')
+  const sample = [
+    '  tarball: https://pkgs.dev.azure.com/org/_packaging/feed/npm/a.tgz',
+    '  tarball: https://evil.visualstudio.com/a.tgz',
+    '  tarball: https://dev.azure.com/org/a.tgz',
+    '  tarball: https://packagefeedproxy.internal/a.tgz',
+    '  integrity: sha1-tbcaJaTRavokglkt36YvzMYLx9E=',
+  ].join('\n')
+  const violations = lockfileViolations('pnpm-lock.yaml', sample)
+  assert.ok(violations.some(v => v.includes('pkgs.dev.azure.com')))
+  assert.ok(violations.some(v => v.includes('visualstudio.com')))
+  assert.ok(violations.some(v => v.includes('dev.azure.com')))
+  assert.ok(violations.some(v => v.includes('packagefeedproxy')))
+  assert.ok(violations.some(v => v.includes('sha1-')))
+})
+
+test('secrets check skips locally when gitleaks is absent and fails when CI=true', async () => {
+  const localResult = await checkSecrets({ root, env: { PATH: '' } })
+  assert.ok('skip' in localResult)
+  const ciResult = await checkSecrets({ root, env: { PATH: '', CI: 'true' } })
+  assert.ok('status' in ciResult && ciResult.status === 'FAIL')
 })
 
 test('--json emits the pinned schema and a failing exit code', async () => {

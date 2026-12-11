@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
+import { readdir, readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'bun:test'
-import yaml from 'js-yaml'
 import { registry } from '../checks/registry.ts'
-import { parsePackageManifest } from '../lib/manifest.ts'
+import { parsePackageManifest } from '../lib/runner.ts'
 
 const root = resolve(fileURLToPath(new URL('../..', import.meta.url)))
-const workflowPath = join(root, '.github', 'workflows', 'quality-gates.yml')
+const workflowsDir = join(root, '.github', 'workflows')
+const workflowPath = join(workflowsDir, 'quality-gates.yml')
 // Each CI group is proved by exactly one job; JOB_GROUPS is pinned to registry.ciGroups below.
 const JOB_GROUPS: readonly (readonly [string, string])[] = [['quality', 'quality'], ['compatibility', 'compat']]
 const ALIAS = /^pnpm run check\b/u
@@ -19,11 +19,13 @@ interface WorkflowStep {
   'continue-on-error'?: unknown
   run?: unknown
   uses?: unknown
+  with?: Record<string, unknown>
 }
 
 interface WorkflowJob {
   if?: unknown
   'continue-on-error'?: unknown
+  uses?: unknown
   steps?: WorkflowStep[]
 }
 
@@ -119,17 +121,56 @@ function workflowViolations(workflow: WorkflowDocument, ciGroups: readonly strin
   return violations
 }
 
-async function loadWorkflow(): Promise<WorkflowDocument> {
-  const value: unknown = yaml.load(await readFile(workflowPath, 'utf8'))
+async function loadWorkflow(path = workflowPath): Promise<WorkflowDocument> {
+  const value: unknown = Bun.YAML.parse(await readFile(path, 'utf8'))
   assert.ok(typeof value === 'object' && value !== null, 'workflow must be a mapping')
   const workflow = value as WorkflowDocument
   assert.ok(typeof workflow.jobs === 'object' && workflow.jobs !== null, 'workflow.jobs must be a mapping')
   return workflow
 }
 
+function actionPinViolations(file: string, workflow: WorkflowDocument): string[] {
+  const violations: string[] = []
+  for (const [jobId, entry] of Object.entries(workflow.jobs)) {
+    if (typeof entry.uses === 'string' && !entry.uses.startsWith('./') && !/@[0-9a-f]{40}$/u.test(entry.uses)) {
+      violations.push(`${file} job ${jobId} uses unpinned action ${entry.uses}`)
+    }
+    for (const [index, step] of (entry.steps ?? []).entries()) {
+      if (typeof step.uses !== 'string' || step.uses.startsWith('./')) continue
+      if (!/@[0-9a-f]{40}$/u.test(step.uses)) {
+        violations.push(`${file} ${jobId} step ${index + 1} uses unpinned action ${step.uses}`)
+      }
+      if (step.uses.startsWith('oven-sh/setup-bun@')) {
+        const version = step.with?.['bun-version']
+        if (typeof version !== 'string' || version.trim() === '' || version === 'latest') {
+          violations.push(`${file} ${jobId} step ${index + 1} must pin an explicit bun-version`)
+        }
+      }
+    }
+  }
+  return violations
+}
+
 test('the committed workflow satisfies every CI parity rule', async () => {
   assert.deepEqual(JOB_GROUPS.map(([, group]) => group), registry.ciGroups)
   assert.deepEqual(workflowViolations(await loadWorkflow()), [])
+})
+
+test('all GitHub workflows SHA-pin third-party actions and pin explicit bun-version', async () => {
+  const files = (await readdir(workflowsDir)).filter(name => /\.ya?ml$/u.test(name)).sort()
+  assert.ok(files.includes('ci.yml') && files.includes('release.yml') && files.includes('quality-gates.yml'))
+  const violations: string[] = []
+  for (const file of files) {
+    const wf = await loadWorkflow(join(workflowsDir, file))
+    violations.push(...actionPinViolations(file, wf))
+    if (file === 'ci.yml' || file === 'release.yml') {
+      assert.ok(
+        Object.values(wf.jobs).some(j => j.uses === './.github/workflows/quality-gates.yml'),
+        `${file} must delegate gates to quality-gates.yml`,
+      )
+    }
+  }
+  assert.deepEqual(violations, [])
 })
 
 test('reusable workflow inputs and compatibility artifacts survive the rewrite', async () => {

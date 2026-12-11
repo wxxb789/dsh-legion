@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { test } from 'bun:test'
 import {
-  findExecutable, isDirectRun, normalizeNewlines, resolveInvocation, runCommand,
+  findExecutable, isDirectRun, normalizeNewlines, resolveArgv, runCommand,
 } from '../lib/process.ts'
 
 const METACHARACTERS = ['&', '|', '<', '>', '^', '%', '!', '"', '(', ')', '\r', '\n', '\0']
@@ -92,67 +92,39 @@ test('an explicit Windows extension is probed literally', async () => {
   })
 })
 
-test('a batch program launches through an explicit cmd.exe command line', () => {
-  assert.deepEqual(
-    resolveInvocation('C:\\tools\\pnpm.cmd', ['run', 'build'], { ComSpec: 'C:\\Windows\\system32\\cmd.exe' }, 'win32'),
-    {
-      command: 'C:\\Windows\\system32\\cmd.exe',
-      args: ['/d', '/s', '/c', '""C:\\tools\\pnpm.cmd" "run" "build""'],
-      verbatim: true,
-    },
-  )
-  assert.deepEqual(resolveInvocation('C:\\tools\\a.BAT', ['x'], {}, 'win32'), {
-    command: 'cmd.exe',
-    args: ['/d', '/s', '/c', '""C:\\tools\\a.BAT" "x""'],
-    verbatim: true,
-  })
-  assert.equal(
-    resolveInvocation('C:\\tools\\a.bat', [], { COMSPEC: 'D:\\bin\\cmd.exe' }, 'win32').command,
-    'D:\\bin\\cmd.exe',
-  )
-})
-
 test('batch launches fail closed on cmd.exe metacharacters', () => {
   for (const metacharacter of METACHARACTERS) {
     assert.throws(
-      () => resolveInvocation('C:\\tools\\a.cmd', ['safe', `a${metacharacter}b`], {}, 'win32'),
-      /refusing to launch .* through cmd\.exe: unsafe metacharacter/u,
+      () => resolveArgv('C:\\tools\\a.cmd', ['safe', `a${metacharacter}b`], {}, 'win32'),
+      /refusing to launch .*: unsafe cmd\.exe metacharacter/u,
       `metacharacter ${JSON.stringify(metacharacter)} must be rejected`,
     )
   }
   assert.throws(
-    () => resolveInvocation('C:\\tools\\a.cmd', ['a & echo INJECTED'], {}, 'win32'),
-    /unsafe metacharacter in argument "a & echo INJECTED"/u,
+    () => resolveArgv('C:\\tools\\a.cmd', ['a & echo INJECTED'], {}, 'win32'),
+    /unsafe cmd\.exe metacharacter in "a & echo INJECTED"/u,
   )
-  assert.throws(
-    () => resolveInvocation('C:\\tools\\a"b.cmd', ['safe'], {}, 'win32'),
-    /the program path is not shell-safe/u,
+  assert.deepEqual(
+    resolveArgv('C:\\tools\\a.cmd', ['run', 'build', '--filter=core'], {}, 'win32'),
+    ['C:\\tools\\a.cmd', 'run', 'build', '--filter=core'],
   )
-  assert.doesNotThrow(() => resolveInvocation('C:\\tools\\a.cmd', ['run', 'build', '--filter=core'], {}, 'win32'))
 })
 
 test('non-Windows launches keep argv untouched', () => {
-  assert.deepEqual(resolveInvocation('a.cmd', ['a & b'], { PATH: '' }, 'linux'), {
-    command: 'a.cmd',
-    args: ['a & b'],
-  })
+  assert.deepEqual(resolveArgv('a.cmd', ['a & b'], { PATH: '' }, 'linux'), ['a.cmd', 'a & b'])
 })
 
-test('resolveInvocation propagates a custom env into PATH and native resolution', async () => {
+test('resolveArgv propagates a custom env into PATH and pnpm npm_execpath resolution', async () => {
   await withTemporaryDirectory(directory => {
     writeWindowsFixtures(directory)
     const tool = join(directory, 'tool.cmd')
-    assert.deepEqual(resolveInvocation('tool', ['status'], { PATH: `"${directory}"`, PATHEXT: '.cmd' }, 'win32'), {
-      command: 'cmd.exe',
-      args: ['/d', '/s', '/c', `""${tool}" "status""`],
-      verbatim: true,
-    })
+    assert.deepEqual(resolveArgv('tool', ['status'], { PATH: `"${directory}"`, PATHEXT: '.cmd' }, 'win32'), [tool, 'status'])
     assert.deepEqual(
-      resolveInvocation('pnpm', ['run', 'build'], {
+      resolveArgv('pnpm', ['run', 'build'], {
         npm_execpath: 'C:\\pnpm\\bin\\pnpm.cjs',
         npm_node_execpath: 'C:\\node\\node.exe',
       }, 'win32'),
-      { command: 'C:\\node\\node.exe', args: ['C:\\pnpm\\bin\\pnpm.cjs', 'run', 'build'] },
+      ['C:\\node\\node.exe', 'C:\\pnpm\\bin\\pnpm.cjs', 'run', 'build'],
     )
   })
 })
@@ -165,11 +137,10 @@ windowsTest('a safe .cmd fixture executes end to end', async () => {
     writeFileSync(script, '@echo off\r\necho ARGS:%*\r\n')
     const result = await runCommand({ program: script, args: ['safe', 'value'], cwd: directory, timeoutMs: 60_000 })
     assert.equal(result.status, 0, normalizeNewlines(result.stderr))
-    // cmd.exe receives one quoted argv value per argument, so %* echoes them quoted.
-    assert.match(normalizeNewlines(result.stdout), /ARGS:"safe" "value"/u)
+    assert.match(normalizeNewlines(result.stdout), /ARGS:safe value/u)
     await assert.rejects(
       runCommand({ program: script, args: ['a & echo INJECTED'], cwd: directory, timeoutMs: 60_000 }),
-      /refusing to launch .* through cmd\.exe/u,
+      /unsafe cmd\.exe metacharacter/u,
     )
   })
 })
