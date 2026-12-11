@@ -97,6 +97,7 @@ jobs:
         run: pnpm exec node scripts/install-dsh-tarballs.mjs --from "${{ runner.temp }}/dsh-npm" --registry "${{ env.DSH_REGISTRY }}"
       - if: inputs.dsh-source-artifact != ''
         run: pnpm exec node scripts/verify-dependency-preflight.mjs --non-applicable "source installer rewrote every workspace DSH edge to supplied tarballs" --output "${{ runner.temp }}/dependency-preflight-report.json"
+      - run: bun run .github/scripts/install-gitleaks.ts
       - run: pnpm run check --group quality
 
   compatibility:

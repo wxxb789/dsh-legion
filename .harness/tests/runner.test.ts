@@ -1,16 +1,30 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'bun:test'
-import { registry } from '../checks/registry.ts'
-import { runCommand } from '../lib/process.ts'
-import { parseArguments, runHarness } from '../lib/runner.ts'
-import type { HarnessOutcome, WritableSink } from '../lib/runner.ts'
-import type {
-  CheckInvocation, CheckResult, HarnessCheck, HarnessRegistry,
-} from '../lib/types.ts'
+import {
+  extractCommand,
+  probeInstalledVersion,
+  verifySha256,
+} from '../../.github/scripts/install-gitleaks.ts'
+import { probePublishedPackageVersion, profileInstall, registry } from '../checks/registry.ts'
+import { checkLockfiles, lockfileViolations } from '../checks/lockfile.ts'
+import { checkSecrets } from '../checks/secrets.ts'
+import { findExecutable, runCommand } from '../lib/process.ts'
+import {
+  parseArguments,
+  runHarness,
+  type CheckInvocation,
+  type CheckResult,
+  type HarnessCheck,
+  type HarnessOutcome,
+  type HarnessRegistry,
+  type WritableSink,
+} from '../lib/runner.ts'
 
 const root = resolve(fileURLToPath(new URL('../..', import.meta.url)))
 const entrypoint = join(root, '.harness', 'check.ts')
@@ -149,6 +163,144 @@ test('profile-install declares offline as a boundary, never a silent skip', asyn
   const sourceInstall = await check.command({ root, env: { DSH_LEGION_SOURCE_INSTALL: '1' } })
   assert.ok('skip' in sourceInstall, 'a source install must skip the registry profile install')
   assert.match(sourceInstall.skip, /not applicable/u)
+})
+
+test('probePublishedPackageVersion classifies 404, HTTP errors, invalid JSON, and network errors', async () => {
+  const ok = await probePublishedPackageVersion('https://registry.example', 'pkg', '1.0.0', async () =>
+    new Response(JSON.stringify({ versions: { '1.0.0': {} } }), { status: 200 }))
+  assert.deepEqual(ok, { state: 'published' })
+
+  const missing404 = await probePublishedPackageVersion('https://registry.example', 'pkg', '1.0.0', async () =>
+    new Response('not found', { status: 404 }))
+  assert.deepEqual(missing404, { state: 'missing' })
+
+  const http503 = await probePublishedPackageVersion('https://registry.example', 'pkg', '1.0.0', async () =>
+    new Response('unavailable', { status: 503 }))
+  assert.equal(http503.state, 'error')
+
+  const badJson = await probePublishedPackageVersion('https://registry.example', 'pkg', '1.0.0', async () =>
+    new Response('{not-json', { status: 200 }))
+  assert.equal(badJson.state, 'error')
+
+  const netErr = await probePublishedPackageVersion('https://registry.example', 'pkg', '1.0.0', async () => {
+    throw new Error('ECONNRESET')
+  })
+  assert.equal(netErr.state, 'error')
+
+  const failedInvocation = await profileInstall(
+    { root, env: { DSH_REGISTRY: 'https://registry.example' } },
+    async () => { throw new Error('ECONNRESET') },
+  )
+  assert.ok('status' in failedInvocation && failedInvocation.status === 'FAIL')
+})
+
+test('lockfile hygiene checks inline YAML tarballs, quoted npmjs URLs, bun.lock tarballs, mirrors, and sha1', () => {
+  assert.equal(checkLockfiles(root).status, 'PASS')
+  const sample = [
+    '  tarball: https://pkgs.dev.azure.com/org/_packaging/feed/npm/a.tgz',
+    '  tarball: https://evil.visualstudio.com/a.tgz',
+    '  tarball: https://dev.azure.com/org/a.tgz',
+    '  tarball: https://packagefeedproxy.internal/a.tgz',
+    '  integrity: sha1-tbcaJaTRavokglkt36YvzMYLx9E=',
+    '  resolution: {tarball: https://example.org/inline-evil.tgz, integrity: sha512-abc}',
+    '  resolution: {tarball: "https://example.org/quoted-evil.tgz"}',
+  ].join('\n')
+  const violations = lockfileViolations('pnpm-lock.yaml', sample)
+  assert.ok(violations.some(v => v.includes('pkgs.dev.azure.com')))
+  assert.ok(violations.some(v => v.includes('visualstudio.com')))
+  assert.ok(violations.some(v => v.includes('dev.azure.com')))
+  assert.ok(violations.some(v => v.includes('packagefeedproxy')))
+  assert.ok(violations.some(v => v.includes('sha1-')))
+  assert.ok(violations.some(v => v.includes('https://example.org/inline-evil.tgz')))
+  assert.ok(violations.some(v => v.includes('https://example.org/quoted-evil.tgz')))
+
+  const quotedNpmjs = [
+    '  tarball: "https://registry.npmjs.org/foo/-/foo-1.0.0.tgz"',
+    "  tarball: 'https://registry.npmjs.org/bar/-/bar-1.0.0.tgz'",
+    '  resolution: {tarball: "https://registry.npmjs.org/baz/-/baz-1.0.0.tgz"}',
+  ].join('\n')
+  assert.deepEqual(lockfileViolations('pnpm-lock.yaml', quotedNpmjs), [])
+
+  const bunLock = [
+    '{',
+    '  "packages": {',
+    '    "ok": ["ok@1.0.0", "https://registry.npmjs.org/ok/-/ok-1.0.0.tgz", {}, "sha512-ok"],',
+    '    "bad": ["bad@1.0.0", "https://mirror.example.net/bad-1.0.0.tgz", {}, "sha512-bad"],',
+    '  }',
+    '}',
+  ].join('\n')
+  const bunViolations = lockfileViolations('bun.lock', bunLock)
+  assert.equal(bunViolations.length, 1)
+  assert.ok(bunViolations[0]?.includes('https://mirror.example.net/bad-1.0.0.tgz'))
+})
+
+test('secrets check skips locally when gitleaks is absent, fails when CI=true, and fails closed on missing config or synthetic secret', async () => {
+  const localResult = await checkSecrets({ root, env: { PATH: '' } })
+  assert.ok('skip' in localResult)
+  const ciResult = await checkSecrets({ root, env: { PATH: '', CI: 'true' } })
+  assert.ok('status' in ciResult && ciResult.status === 'FAIL')
+
+  const gitleaks = findExecutable('gitleaks', process.env)
+  if (gitleaks === undefined) return
+
+  const tempRoot = realpathSync.native(mkdtempSync(join(realpathSync.native(tmpdir()), 'dsh-legion-secrets-')))
+  try {
+    const git = (...args: string[]): void => {
+      execFileSync('git', args, { cwd: tempRoot, shell: false, stdio: 'ignore' })
+    }
+    git('init', '--quiet')
+    writeFileSync(join(tempRoot, 'clean.txt'), 'hello world\n')
+    git('add', 'clean.txt')
+
+    // Missing .gitleaks.toml must fail closed rather than silently falling back.
+    const missingConfig = await checkSecrets({ root: tempRoot, env: process.env })
+    assert.ok('status' in missingConfig && missingConfig.status === 'FAIL')
+    assert.match(missingConfig.detail, /missing required gitleaks config/u)
+
+    // Add .gitleaks.toml plus a gitignored file containing a secret: clean working tree must PASS.
+    writeFileSync(join(tempRoot, '.gitleaks.toml'), '[extend]\nuseDefault = true\n')
+    writeFileSync(join(tempRoot, '.gitignore'), 'ignored.env\n')
+    // 36-char suffix after prefix matches GitHub PAT length + entropy threshold while split to avoid flagging this test file.
+    const syntheticSecret = ['ghp', '_7xK9mN2pQ4rS6tU8vW0yZ1aB3cD5eF7gH9iJ'].join('')
+    writeFileSync(join(tempRoot, 'ignored.env'), `TOKEN=${syntheticSecret}\n`)
+    const cleanWithIgnored = await checkSecrets({ root: tempRoot, env: process.env })
+    assert.ok('status' in cleanWithIgnored && cleanWithIgnored.status === 'PASS', JSON.stringify(cleanWithIgnored))
+
+    // Untracked non-ignored file containing a synthetic secret must FAIL.
+    writeFileSync(join(tempRoot, 'leaked.env'), `TOKEN=${syntheticSecret}\n`)
+    const leaked = await checkSecrets({ root: tempRoot, env: process.env })
+    assert.ok('status' in leaked && leaked.status === 'FAIL')
+    assert.match(leaked.detail, /gitleaks exited 1/u)
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true, maxRetries: 3 })
+  }
+}, 20_000)
+
+test('install-gitleaks helpers handle missing binary probe, SHA-256 verification, and Windows extraction', () => {
+  const missingPath = join(tmpdir(), `nonexistent-gitleaks-${Date.now()}-${Math.random()}.exe`)
+  assert.equal(probeInstalledVersion(missingPath), '')
+
+  const payload = new TextEncoder().encode('gitleaks-payload')
+  const digest = createHash('sha256').update(payload).digest('hex')
+  assert.doesNotThrow(() => { verifySha256(payload, digest) })
+  assert.throws(() => { verifySha256(payload, '0'.repeat(64)) }, /checksum mismatch/u)
+
+  const winCmd = extractCommand('C:\\temp\\gitleaks.zip', 'C:\\temp\\out', 'gitleaks.exe', 'win32', {
+    SystemRoot: 'C:\\Windows',
+  })
+  if (process.platform === 'win32') {
+    assert.match(winCmd[0] ?? '', /System32[\\/]tar\.exe$/iu)
+  } else {
+    assert.equal(winCmd[0], 'powershell.exe')
+  }
+  const fallbackWinCmd = extractCommand('C:\\temp\\gitleaks.zip', 'C:\\temp\\out', 'gitleaks.exe', 'win32', {
+    SystemRoot: 'Z:\\definitely-missing-windows-root',
+  })
+  assert.equal(fallbackWinCmd[0], 'powershell.exe')
+  assert.match(fallbackWinCmd[4] ?? '', /Expand-Archive/u)
+
+  const linuxCmd = extractCommand('/tmp/gitleaks.tar.gz', '/tmp/out', 'gitleaks', 'linux', {})
+  assert.deepEqual(linuxCmd, ['tar', '-xzf', '/tmp/gitleaks.tar.gz', '-C', '/tmp/out', 'gitleaks'])
 })
 
 test('--json emits the pinned schema and a failing exit code', async () => {

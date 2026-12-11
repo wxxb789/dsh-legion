@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'bun:test'
-import { parsePackageManifest } from '../lib/manifest.ts'
+import { parsePackageManifest } from '../lib/runner.ts'
 import { normalizeNewlines, runCommand } from '../lib/process.ts'
 
 const root = resolve(fileURLToPath(new URL('../..', import.meta.url)))
@@ -51,8 +51,13 @@ function publishedEntries(): Promise<string[]> {
 }
 
 test('the published tarball excludes .harness and keeps the baseline inventory', async () => {
-  const baseline = baselineEntries(await readFile(baselinePath, 'utf8'))
-  const published = await publishedEntries()
+  const [baseline, published, companionResult] = await Promise.all([
+    readFile(baselinePath, 'utf8').then(baselineEntries),
+    publishedEntries(),
+    runCommand({
+      program: 'pnpm', args: ['--dir', 'packages/run-receipt-feed', '--config.ignore-scripts=true', 'pack', '--dry-run'], cwd: root, timeoutMs: 180_000,
+    }),
+  ])
   assert.ok(published.length > 0, 'tarball inventory is empty')
   assert.deepEqual(published.filter(entry => entry.split('/').includes('.harness')), [])
   // `lib/` is build output; the baseline pins every non-build entry, including all published scripts.
@@ -60,7 +65,9 @@ test('the published tarball excludes .harness and keeps the baseline inventory',
     published.filter(entry => !entry.startsWith('lib/')).sort(),
     [...baseline].sort(),
   )
-})
+  assert.equal(companionResult.status, 0, normalizeNewlines(companionResult.stderr))
+  assert.deepEqual(tarballContents(companionResult.stdout).filter(e => e.split('/').includes('.harness')), [])
+}, 180_000)
 
 test('every manifest-declared scripts file stays in the tarball', async () => {
   const manifest = parsePackageManifest(await readFile(join(root, 'package.json'), 'utf8'))
