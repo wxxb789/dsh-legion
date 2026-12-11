@@ -49,6 +49,7 @@ jobs:
     timeout-minutes: 20
     env:
       DSH_LEGION_DSH_TEST_SOURCE: ${{ github.workspace }}/dsh-test-source
+      DSH_LEGION_SOURCE_INSTALL: ${{ inputs.dsh-source-artifact != '' && '1' || '0' }}
     strategy:
       fail-fast: false
       matrix:
@@ -93,16 +94,7 @@ jobs:
         run: pnpm exec node scripts/install-dsh-tarballs.mjs --from "${{ runner.temp }}/dsh-npm" --registry "${{ env.DSH_REGISTRY }}"
       - if: inputs.dsh-source-artifact != ''
         run: pnpm exec node scripts/verify-dependency-preflight.mjs --non-applicable "source installer rewrote every workspace DSH edge to supplied tarballs" --output "${{ runner.temp }}/dependency-preflight-report.json"
-      - run: pnpm run typecheck
-      - run: pnpm run build
-      - run: pnpm run test:composition:built
-      - run: pnpm run verify:contract
-      - run: pnpm run verify:journal-contract
-      - run: pnpm run test:unit
-      - run: pnpm run verify:reproducible-pack
-      - run: pnpm run verify:pack
-      - if: inputs.dsh-source-artifact == ''
-        run: pnpm run test:profile-install
+      - run: pnpm run check --group quality
 
   compatibility:
     needs: dependency-preflight
@@ -142,22 +134,12 @@ jobs:
         run: pnpm exec node scripts/install-dsh-tarballs.mjs --from "${{ runner.temp }}/dsh-npm" --registry "${{ env.DSH_REGISTRY }}"
       - if: inputs.dsh-source-artifact != ''
         run: pnpm exec node scripts/verify-dependency-preflight.mjs --non-applicable "source installer rewrote every workspace DSH edge to supplied tarballs" --output "${{ runner.temp }}/dependency-preflight-report.json"
-      - run: pnpm run build
-      - run: pnpm run verify:contract
-      - run: pnpm run verify:journal-contract
-      - run: pnpm run test:recovery
-      - if: inputs.tarball-artifact == ''
-        run: pnpm run test:packed-delegation
+      - run: pnpm run check --group compat
         env:
           DSH_VERSION_CHANNEL: ${{ matrix.dsh.channel }}
           DSH_LEGION_OFFLINE: ${{ inputs.dsh-source-artifact != '' && '1' || '0' }}
           DSH_COMPATIBILITY_RECEIPT: ${{ inputs.dsh-source-artifact == '' && format('compatibility-{0}-{1}-{2}.json', matrix.platform.id, matrix.dsh.channel, matrix.node) || '' }}
-      - if: inputs.tarball-artifact != ''
-        run: pnpm run test:packed-delegation-supplied -- package-tarball
-        env:
-          DSH_VERSION_CHANNEL: ${{ matrix.dsh.channel }}
-          DSH_LEGION_OFFLINE: ${{ inputs.dsh-source-artifact != '' && '1' || '0' }}
-          DSH_COMPATIBILITY_RECEIPT: ${{ inputs.dsh-source-artifact == '' && format('compatibility-{0}-{1}-{2}.json', matrix.platform.id, matrix.dsh.channel, matrix.node) || '' }}
+          DSH_LEGION_TARBALL_DIR: ${{ inputs.tarball-artifact != '' && 'package-tarball' || '' }}
       - if: inputs.dsh-source-artifact == ''
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:

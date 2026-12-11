@@ -6,7 +6,7 @@ Work directly on `main`. Do not create a feature branch, worktree, pull request,
 
 1. Inspect the current request, `git status`, recent commits, and active validation state.
 2. Make scoped changes without reverting unrelated work.
-3. Run focused tests while developing, then `pnpm run check` before pushing code changes.
+3. Run focused tests while developing, then `pnpm run check` (see [`.harness/README.md`](.harness/README.md)) before pushing code changes.
 4. Commit with an English Conventional Commit message.
 5. Push directly to `origin/main` and verify the resulting GitHub Actions run.
 

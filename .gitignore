@@ -6,3 +6,5 @@ dist/
 *.tgz
 .DS_Store
 Thumbs.db
+# Harness plumbing, not package build output.
+!/.harness/lib/

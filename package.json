@@ -105,7 +105,7 @@
     "benchmark:protocol": "node scripts/benchmark-protocol.mjs",
     "benchmark:quality:evaluate": "node scripts/evaluate-quality-campaign.mjs",
     "benchmark:exposure:evaluate": "node scripts/evaluate-exposure-evidence.mjs",
-    "check": "pnpm run typecheck && pnpm run build && pnpm run verify:contract && pnpm run verify:journal-contract && pnpm run test:unit && pnpm run test:composition:built && pnpm run benchmark:protocol && pnpm run verify:reproducible-pack && pnpm run verify:pack",
+    "check": "node .harness/check.mjs",
     "prepare": "pnpm run build:package",
     "prepack": "pnpm run typecheck:package && pnpm run build:package && pnpm run test:unit:package"
   },

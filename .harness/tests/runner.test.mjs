@@ -1,0 +1,178 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, realpathSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import test from 'node:test'
+import { registry } from '../checks/registry.mjs'
+import { runCommand } from '../lib/process.mjs'
+import { runHarness } from '../lib/runner.mjs'
+
+const root = resolve(import.meta.dirname, '../..')
+const entrypoint = join(root, '.harness', 'check.mjs')
+const fixtureCli = join(import.meta.dirname, 'fixtures', 'cli.mjs')
+
+function collector() {
+  return { text: '', write(chunk) { this.text += String(chunk); return true } }
+}
+
+function fixtureRegistry(checks) {
+  return {
+    title: 'fixture harness',
+    checks,
+    groups: { fixture: checks.map(check => check.id) },
+    defaultGroup: 'fixture',
+    ciGroups: [],
+  }
+}
+
+const nodeCommand = source => () => ({ program: process.execPath, args: ['-e', source] })
+
+async function runFixture(checks, argv = []) {
+  const stdout = collector()
+  const stderr = collector()
+  const outcome = await runHarness({ registry: fixtureRegistry(checks), root, argv, stdout, stderr })
+  return { ...outcome, stdout: stdout.text, stderr: stderr.text }
+}
+
+test('registry keeps CI groups separate from the full-only benchmark', () => {
+  assert.equal(registry.defaultGroup, 'quality')
+  assert.deepEqual(registry.ciGroups, ['quality', 'compat'])
+  assert.ok(registry.groups.quality.includes('typecheck'))
+  assert.ok(registry.groups.compat.includes('packed-delegation'))
+  assert.ok(!registry.groups.quality.includes('benchmark-protocol'))
+  assert.ok(!registry.groups.compat.includes('benchmark-protocol'))
+  assert.ok(registry.groups.full.includes('benchmark-protocol'))
+  assert.equal(registry.groups.full.length, registry.checks.length)
+})
+
+test('--list resolves the repository from the root, a subdirectory, and $TEMP', async () => {
+  const tempRoot = realpathSync.native(tmpdir())
+  const temporary = realpathSync.native(mkdtempSync(join(tempRoot, 'dsh-legion-harness-cwd-')))
+  for (const cwd of [root, join(root, 'docs'), temporary]) {
+    const result = await runCommand({
+      program: process.execPath, args: [entrypoint, '--list'], cwd, timeoutMs: 60_000,
+    })
+    assert.equal(result.status, 0, `${cwd}: ${result.stderr}`)
+    assert.match(result.stdout, /quality \(default\)/u)
+    assert.match(result.stdout, /compat\n/u)
+    assert.match(result.stdout, /benchmark-protocol/u)
+  }
+})
+
+test('unknown groups and flags exit 2 with usage', async () => {
+  for (const argv of [['--group', 'nope'], ['--wat'], ['--group']]) {
+    const result = await runCommand({
+      program: process.execPath, args: [entrypoint, ...argv], cwd: root, timeoutMs: 60_000,
+    })
+    assert.equal(result.status, 2, `${argv.join(' ')}: ${result.stderr}`)
+    assert.match(result.stderr, /usage: node \.harness\/check\.mjs/u)
+  }
+})
+
+test('--json emits the pinned schema and a failing exit code', async () => {
+  const result = await runCommand({
+    program: process.execPath,
+    args: [fixtureCli, '--json'],
+    cwd: root,
+    env: { ...process.env, HARNESS_FIXTURE: 'fail' },
+    timeoutMs: 60_000,
+  })
+  assert.equal(result.status, 1, result.stderr)
+  const payload = JSON.parse(result.stdout)
+  assert.deepEqual(Object.keys(payload).sort(), ['checks', 'ok', 'partial', 'schema_version'])
+  assert.equal(payload.schema_version, 1)
+  assert.equal(payload.ok, false)
+  assert.deepEqual(payload.partial, [])
+  assert.equal(payload.checks.length, 1)
+  assert.deepEqual(Object.keys(payload.checks[0]).sort(), ['detail', 'id', 'ms', 'status'])
+  assert.equal(payload.checks[0].status, 'FAIL')
+  assert.equal(typeof payload.checks[0].ms, 'number')
+})
+
+test('an optional skip reports a partial pass', async () => {
+  const outcome = await runFixture([
+    { id: 'fixture-pass', title: 'fixture pass', command: nodeCommand('process.exit(0)') },
+    { id: 'optional-skip', title: 'fixture optional skip', optional: true, command: () => ({ skip: 'tool not installed' }) },
+  ])
+  assert.equal(outcome.code, 0)
+  assert.deepEqual(outcome.partial, ['optional-skip'])
+  assert.match(outcome.stdout, /GATE: PASS \(partial: optional-skip\)/u)
+})
+
+test('a required skip fails closed', async () => {
+  const outcome = await runFixture([
+    { id: 'required-skip', title: 'fixture required skip', command: () => ({ skip: 'tool not installed' }) },
+  ])
+  assert.equal(outcome.code, 1)
+  assert.equal(outcome.results[0].status, 'FAIL')
+  assert.match(outcome.stdout, /required check returned SKIP/u)
+  assert.match(outcome.stdout, /GATE: FAIL/u)
+})
+
+test('an optional boundary is disclosed as partial and a required boundary fails', async () => {
+  const optional = await runFixture([
+    { id: 'fixture-pass', title: 'fixture pass', command: nodeCommand('process.exit(0)') },
+    { id: 'boundary', title: 'fixture boundary', optional: true, command: () => ({ boundary: 'Linux-only proof' }) },
+  ])
+  assert.equal(optional.code, 0)
+  assert.deepEqual(optional.partial, ['boundary'])
+  assert.match(optional.stdout, /GATE: PASS \(partial: boundary\)/u)
+
+  const required = await runFixture([
+    { id: 'boundary', title: 'fixture boundary', command: () => ({ boundary: 'Linux-only proof' }) },
+  ])
+  assert.equal(required.code, 1)
+  assert.equal(required.results[0].status, 'FAIL')
+  assert.match(required.stdout, /required check returned BOUNDARY/u)
+})
+
+test('zero executed checks fail the gate', async () => {
+  const outcome = await runFixture([
+    { id: 'optional-skip', title: 'fixture optional skip', optional: true, command: () => ({ skip: 'tool not installed' }) },
+  ])
+  assert.equal(outcome.code, 1)
+  assert.match(outcome.stdout, /zero checks executed/u)
+  assert.match(outcome.stdout, /GATE: FAIL/u)
+})
+
+test('a failing command is a must-fail negative fixture', async () => {
+  const outcome = await runFixture([
+    {
+      id: 'negative',
+      title: 'fixture must fail',
+      command: nodeCommand("process.stderr.write('invariant violated\\n'); process.exit(3)"),
+    },
+  ])
+  assert.equal(outcome.code, 1)
+  assert.equal(outcome.results[0].status, 'FAIL')
+  assert.match(outcome.results[0].detail, /exit 3/u)
+  assert.match(outcome.stdout, /invariant violated/u)
+})
+
+test('a hung check is killed at its deadline', async () => {
+  const startedAt = Date.now()
+  const outcome = await runFixture([
+    {
+      id: 'hung',
+      title: 'fixture hung',
+      command: () => ({ program: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'], timeoutMs: 500 }),
+    },
+  ])
+  assert.equal(outcome.code, 1)
+  assert.equal(outcome.results[0].status, 'FAIL')
+  assert.match(outcome.results[0].detail, /timed out/u)
+  assert.ok(Date.now() - startedAt < 15_000)
+})
+
+test('failure output is bounded', async () => {
+  const outcome = await runFixture([
+    {
+      id: 'noisy',
+      title: 'fixture noisy',
+      command: nodeCommand("for (let index = 0; index < 200; index += 1) process.stderr.write(`line ${index}\\n`); process.exit(1)"),
+    },
+  ])
+  assert.equal(outcome.code, 1)
+  assert.match(outcome.stdout, /\[output truncated\]/u)
+  assert.ok(outcome.stdout.split('\n').length < 80)
+})
