@@ -14,25 +14,28 @@ export function usageText(registry) {
 
 export function parseArguments(argv, registry) {
   const options = { group: registry.defaultGroup, json: false, list: false }
+  let groupGiven = false
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index]
     if (argument === '--json') {
       options.json = true
     } else if (argument === '--list') {
       options.list = true
-    } else if (argument === '--group') {
-      const value = argv[index + 1]
+    } else if (argument === '--group' || argument.startsWith('--group=')) {
+      if (groupGiven) throw new UsageError('--group may be given only once')
+      const value = argument === '--group' ? argv[index + 1] : argument.slice('--group='.length)
       if (value === undefined) throw new UsageError('--group requires a value')
       options.group = value
-      index += 1
-    } else if (argument.startsWith('--group=')) {
-      options.group = argument.slice('--group='.length)
+      groupGiven = true
+      if (argument === '--group') index += 1
     } else if (argument.startsWith('-')) {
       throw new UsageError(`unknown option: ${argument}`)
     } else {
       throw new UsageError(`unexpected argument: ${argument}`)
     }
   }
+  if (options.list && groupGiven) throw new UsageError('--list cannot be combined with --group')
+  if (options.list && options.json) throw new UsageError('--list cannot be combined with --json')
   if (!Object.hasOwn(registry.groups, options.group)) {
     throw new UsageError(`unknown group: ${options.group}`)
   }

@@ -1,17 +1,53 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { closeSync, mkdtempSync, openSync, readSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { resolveNativeInvocation } from '../../scripts/native-command.mjs'
 
-const WINDOWS = process.platform === 'win32'
 const MAX_CAPTURE_BYTES = 256 * 1024
 const CLOSE_GRACE_MS = 2_000
+// cmd.exe re-parses its command line, so every argv value that reaches it must be inert.
+const CMD_ARGUMENT_UNSAFE = /[&|<>^%!"()\r\n\0]/u
+const CMD_PROGRAM_UNSAFE = /["\r\n\0]/u
 
 export const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000
 
 export function normalizeNewlines(text) {
   return text.replace(/\r\n?/gu, '\n')
+}
+
+function environmentValue(environment, key, platform = process.platform) {
+  if (environment[key] !== undefined) return environment[key]
+  if (platform !== 'win32') return undefined
+  const wanted = key.toLowerCase()
+  for (const [name, value] of Object.entries(environment)) {
+    if (name.toLowerCase() === wanted && value !== undefined) return value
+  }
+  return undefined
+}
+
+function withoutSurroundingQuotes(value) {
+  const trimmed = value.trim()
+  return trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')
+    ? trimmed.slice(1, -1)
+    : trimmed
+}
+
+/**
+ * Windows resolves a bare name through PATHEXT only, so an extensionless POSIX shim
+ * sitting next to `tool.CMD` can never win. A name that already carries an extension is
+ * probed literally.
+ */
+function executableNames(name, environment, platform) {
+  if (platform !== 'win32') return [name]
+  const extensions = environmentValue(environment, 'PATHEXT', platform) ?? '.COM;.EXE;.BAT;.CMD'
+  return extensions
+    .split(';')
+    .map(extension => extension.trim())
+    .filter(Boolean)
+    .map(extension => (extension.startsWith('.') ? extension : `.${extension}`))
+    .map(extension => `${name}${extension}`)
 }
 
 /** Resolve an executable through PATH and PATHEXT without a shell. */
@@ -23,12 +59,12 @@ export function findExecutable(name, environment = process.env, platform = proce
       return undefined
     }
   }
-  const pathValue = environment.PATH ?? environment.Path ?? ''
-  const extensions = platform === 'win32'
-    ? [''].concat((environment.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean))
-    : ['']
-  const candidates = /\.[^.\\/]+$/u.test(name) ? [name] : extensions.map(extension => `${name}${extension}`)
-  for (const directory of pathValue.split(platform === 'win32' ? ';' : ':').filter(Boolean)) {
+  const pathValue = environmentValue(environment, 'PATH', platform) ?? ''
+  const hasExtension = /\.[^.\\/]+$/u.test(name)
+  const candidates = hasExtension ? [name] : executableNames(name, environment, platform)
+  for (const entry of pathValue.split(platform === 'win32' ? ';' : ':')) {
+    const directory = withoutSurroundingQuotes(entry)
+    if (directory === '') continue
     for (const candidate of candidates) {
       const fullPath = join(directory, candidate)
       try {
@@ -41,16 +77,60 @@ export function findExecutable(name, environment = process.env, platform = proce
   return undefined
 }
 
-function resolveInvocation(program, args, environment) {
-  if (program === 'pnpm') {
-    const invocation = resolveNativeInvocation('pnpm', args, { env: environment, findExecutable })
-    if (invocation.command !== 'pnpm') return invocation
-    const executable = findExecutable('pnpm', environment)
-    if (executable === undefined) throw new Error('pnpm was not found on PATH')
-    return { command: executable, args: invocation.args }
+function isBatchFile(path) {
+  return /\.(?:cmd|bat)$/iu.test(path)
+}
+
+function batchInvocation(command, args, environment, platform) {
+  if (CMD_PROGRAM_UNSAFE.test(command)) {
+    throw new Error(`refusing to launch ${JSON.stringify(command)} through cmd.exe: the program path is not shell-safe`)
   }
-  if (isAbsolute(program)) return { command: program, args: [...args] }
-  return { command: findExecutable(program, environment) ?? program, args: [...args] }
+  for (const argument of args) {
+    if (CMD_ARGUMENT_UNSAFE.test(argument)) {
+      throw new Error(
+        `refusing to launch ${command} through cmd.exe: unsafe metacharacter in argument ${JSON.stringify(argument)}`,
+      )
+    }
+  }
+  const shell = environmentValue(environment, 'ComSpec', platform) ?? 'cmd.exe'
+  const line = [command, ...args].map(value => `"${value}"`).join(' ')
+  return { command: shell, args: ['/d', '/s', '/c', `"${line}"`], verbatim: true }
+}
+
+export function resolveInvocation(program, args, environment = process.env, platform = process.platform) {
+  if (program === 'pnpm') {
+    const invocation = resolveNativeInvocation('pnpm', [...args], {
+      env: environment,
+      platform,
+      findExecutable: name => findExecutable(name, environment, platform),
+    })
+    if (invocation.command !== 'pnpm') return { ...invocation, args: [...invocation.args] }
+    const executable = findExecutable('pnpm', environment, platform)
+    if (executable === undefined) throw new Error('pnpm was not found on PATH')
+    return platform === 'win32' && isBatchFile(executable)
+      ? batchInvocation(executable, invocation.args, environment, platform)
+      : { command: executable, args: [...invocation.args] }
+  }
+  const resolved = isAbsolute(program) ? program : findExecutable(program, environment, platform) ?? program
+  return platform === 'win32' && isBatchFile(resolved)
+    ? batchInvocation(resolved, args, environment, platform)
+    : { command: resolved, args: [...args] }
+}
+
+function canonicalPath(path) {
+  try {
+    return realpathSync.native(resolve(path))
+  } catch {
+    return resolve(path)
+  }
+}
+
+export function isDirectRun(importMetaUrl, argv = process.argv) {
+  const entry = argv[1]
+  if (entry === undefined) return false
+  const self = canonicalPath(fileURLToPath(importMetaUrl))
+  const target = canonicalPath(entry)
+  return process.platform === 'win32' ? self.toLowerCase() === target.toLowerCase() : self === target
 }
 
 function readBounded(path) {
@@ -72,7 +152,7 @@ function readBounded(path) {
 
 function killProcessTree(child) {
   if (child.pid === undefined) return
-  if (WINDOWS) {
+  if (process.platform === 'win32') {
     spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], {
       shell: false, stdio: 'ignore', windowsHide: true,
     })
@@ -90,7 +170,7 @@ function killProcessTree(child) {
   }
 }
 
-const delay = milliseconds => new Promise(resolve => { setTimeout(resolve, milliseconds) })
+const delay = milliseconds => new Promise(resolvePromise => { setTimeout(resolvePromise, milliseconds) })
 
 /**
  * Run one argv-array command with captured stdio and a hard deadline.
@@ -113,7 +193,8 @@ export async function runCommand({
       env,
       shell: false,
       windowsHide: true,
-      detached: !WINDOWS,
+      windowsVerbatimArguments: invocation.verbatim === true,
+      detached: process.platform !== 'win32',
       stdio: ['ignore', stdoutDescriptor, stderrDescriptor],
     })
   } finally {
@@ -121,20 +202,20 @@ export async function runCommand({
     closeSync(stderrDescriptor)
   }
 
-  const completion = new Promise(resolve => {
-    child.once('error', error => { resolve({ error }) })
-    child.once('close', (status, signal) => { resolve({ status, signal }) })
+  const completion = new Promise(resolvePromise => {
+    child.once('error', error => { resolvePromise({ error }) })
+    child.once('close', (status, signal) => { resolvePromise({ status, signal }) })
   })
 
   let timedOut = false
   let outcome
   if (timeoutMs > 0) {
     let timer
-    const deadline = new Promise(resolve => {
+    const deadline = new Promise(resolvePromise => {
       timer = setTimeout(() => {
         timedOut = true
         killProcessTree(child)
-        resolve({ status: null, signal: 'SIGKILL' })
+        resolvePromise({ status: null, signal: 'SIGKILL' })
       }, timeoutMs)
     })
     outcome = await Promise.race([completion, deadline])

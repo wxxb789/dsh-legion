@@ -1,5 +1,8 @@
 import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { resolveNpmRegistry } from '../../scripts/registry-config.mjs'
+
+const eolCheckPath = fileURLToPath(new URL('./eol.mjs', import.meta.url))
 
 const pnpmScript = (script, { args = [], timeoutMs } = {}) => () => ({
   program: 'pnpm',
@@ -26,11 +29,15 @@ async function profileInstall({ root, env }) {
   if (env.DSH_LEGION_SOURCE_INSTALL === '1') {
     return { skip: 'DSH source tarballs replaced registry edges; registry profile install is not applicable' }
   }
+  if (env.DSH_LEGION_OFFLINE === '1') {
+    // Offline is a declared boundary, not proof the package is unpublished, so it never hides a real failure.
+    return { boundary: 'DSH_LEGION_OFFLINE=1: the registry cannot be queried, so the published profile is unverified' }
+  }
   const manifest = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'))
-  const registry = resolveNpmRegistry(root)
+  const registry = resolveNpmRegistry(root, env.DSH_REGISTRY ?? null)
   if (!await publishedPackageHasVersion(registry, 'dsh-legion-receipts', manifest.version)) {
     return {
-      skip: `dsh-legion-receipts@${manifest.version} is not published on ${registry}; run this after both packages publish`,
+      skip: `dsh-legion-receipts@${manifest.version} is not published on ${registry}; publish both packages, then rerun`,
     }
   }
   return { program: 'pnpm', args: ['run', 'test:profile-install'], timeoutMs: 15 * 60 * 1000 }
@@ -52,12 +59,20 @@ export const checks = [
       program: process.execPath,
       args: [
         '--test',
+        '.harness/tests/process.test.mjs',
         '.harness/tests/runner.test.mjs',
         '.harness/tests/ci-parity.test.mjs',
         '.harness/tests/packaging.test.mjs',
+        '.harness/tests/eol.test.mjs',
       ],
       timeoutMs: 5 * 60 * 1000,
     }),
+  },
+  {
+    id: 'eol',
+    title: 'Verify tracked text files store LF in the index',
+    groups: ['quality'],
+    command: () => ({ program: process.execPath, args: [eolCheckPath], timeoutMs: 2 * 60 * 1000 }),
   },
   {
     id: 'typecheck',

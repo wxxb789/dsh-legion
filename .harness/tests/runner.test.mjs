@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, realpathSync } from 'node:fs'
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { registry } from '../checks/registry.mjs'
 import { runCommand } from '../lib/process.mjs'
-import { runHarness } from '../lib/runner.mjs'
+import { parseArguments, runHarness } from '../lib/runner.mjs'
 
 const root = resolve(import.meta.dirname, '../..')
 const entrypoint = join(root, '.harness', 'check.mjs')
@@ -48,14 +48,19 @@ test('registry keeps CI groups separate from the full-only benchmark', () => {
 test('--list resolves the repository from the root, a subdirectory, and $TEMP', async () => {
   const tempRoot = realpathSync.native(tmpdir())
   const temporary = realpathSync.native(mkdtempSync(join(tempRoot, 'dsh-legion-harness-cwd-')))
-  for (const cwd of [root, join(root, 'docs'), temporary]) {
-    const result = await runCommand({
-      program: process.execPath, args: [entrypoint, '--list'], cwd, timeoutMs: 60_000,
-    })
-    assert.equal(result.status, 0, `${cwd}: ${result.stderr}`)
-    assert.match(result.stdout, /quality \(default\)/u)
-    assert.match(result.stdout, /compat\n/u)
-    assert.match(result.stdout, /benchmark-protocol/u)
+  try {
+    for (const cwd of [root, join(root, 'docs'), temporary]) {
+      const result = await runCommand({
+        program: process.execPath, args: [entrypoint, '--list'], cwd, timeoutMs: 60_000,
+      })
+      assert.equal(result.status, 0, `${cwd}: ${result.stderr}`)
+      assert.match(result.stdout, /quality \(default\)/u)
+      assert.match(result.stdout, /compat\n/u)
+      assert.match(result.stdout, /benchmark-protocol/u)
+      assert.match(result.stdout, /\beol\b/u)
+    }
+  } finally {
+    rmSync(temporary, { recursive: true, force: true, maxRetries: 3 })
   }
 })
 
@@ -67,6 +72,41 @@ test('unknown groups and flags exit 2 with usage', async () => {
     assert.equal(result.status, 2, `${argv.join(' ')}: ${result.stderr}`)
     assert.match(result.stderr, /usage: node \.harness\/check\.mjs/u)
   }
+})
+
+test('conflicting and repeated flags exit 2 with usage', async () => {
+  const cases = [
+    ['--list', '--group', 'compat'],
+    ['--list', '--json'],
+    ['--group', 'quality', '--group', 'compat'],
+    ['--group=quality', '--group', 'compat'],
+  ]
+  for (const argv of cases) {
+    const result = await runCommand({
+      program: process.execPath, args: [entrypoint, ...argv], cwd: root, timeoutMs: 60_000,
+    })
+    assert.equal(result.status, 2, `${argv.join(' ')}: ${result.stderr}`)
+    assert.match(result.stderr, /usage: node \.harness\/check\.mjs/u)
+  }
+})
+
+test('parseArguments rejects conflicting flags before resolving the group', () => {
+  assert.throws(() => parseArguments(['--list', '--group', 'nope'], registry), /--list cannot be combined with --group/u)
+  assert.throws(() => parseArguments(['--list', '--json'], registry), /--list cannot be combined with --json/u)
+  assert.throws(() => parseArguments(['--group', 'quality', '--group=compat'], registry), /--group may be given only once/u)
+  assert.deepEqual(parseArguments(['--group', 'compat'], registry), { group: 'compat', json: false, list: false })
+  assert.deepEqual(parseArguments(['--json'], registry), { group: 'quality', json: true, list: false })
+})
+
+test('profile-install declares offline as a boundary, never a silent skip', async () => {
+  const check = registry.checks.find(candidate => candidate.id === 'profile-install')
+  assert.ok(check, 'profile-install must stay registered')
+  assert.equal(check.optional, true)
+  const offline = await check.command({ root, env: { DSH_LEGION_OFFLINE: '1' } })
+  assert.equal(offline.skip, undefined)
+  assert.match(offline.boundary, /registry cannot be queried/u)
+  const sourceInstall = await check.command({ root, env: { DSH_LEGION_SOURCE_INSTALL: '1' } })
+  assert.match(sourceInstall.skip, /not applicable/u)
 })
 
 test('--json emits the pinned schema and a failing exit code', async () => {
