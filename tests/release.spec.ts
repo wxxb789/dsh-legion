@@ -142,7 +142,10 @@ describe('reproducible CI and release contracts', () => {
       }),
     }))
     expect(workflow).toContain('DSH_LEGION_DSH_TEST_SOURCE')
-    expect(parsedWorkflow.jobs.quality.steps).toContainEqual({ run: 'pnpm run test:composition:built' })
+    expect(parsedWorkflow.jobs.quality.steps).toContainEqual({ run: 'pnpm run check --group quality' })
+    expect(parsedWorkflow.jobs.compatibility.steps).toContainEqual(expect.objectContaining({
+      run: 'pnpm run check --group compat',
+    }))
     expect(parsedWorkflow.jobs.compatibility.strategy.matrix.dsh).toContain('minimum')
     expect(parsedWorkflow.jobs.compatibility.strategy.matrix.dsh).toContain('latest-tested')
     expect(readFileSync(join(ROOT, '.npmrc'), 'utf8').replace(/\r\n/g, '\n'))
@@ -172,15 +175,16 @@ describe('reproducible CI and release contracts', () => {
     expect(workflow).toContain('22.19.0')
     expect(workflow).toContain('24.19.0')
     expect(workflow).toContain('pnpm install --frozen-lockfile')
-    expect(workflow).toContain('pnpm run verify:journal-contract')
-    expect(workflow).toContain('pnpm run test:recovery')
+    expect(workflow).toContain('pnpm run check --group quality')
+    expect(workflow).toContain('pnpm run check --group compat')
     // Version values are resolved from the compatibility contract at runtime;
     // the workflow carries only stable channel names, never a duplicate literal.
     expect(workflow).toContain('DSH_VERSION_CHANNEL: ${{ matrix.dsh.channel }}')
     expect(workflow).not.toContain('matrix.dsh.version')
     expect(workflow).not.toContain('>=0.1.0-rc.6 <0.2.0')
-    expect(workflow).toContain('pnpm run test:packed-delegation')
-    expect(workflow).toContain('test:packed-delegation-supplied')
+    expect(workflow).toContain("DSH_LEGION_TARBALL_DIR: ${{ inputs.tarball-artifact != '' && 'package-tarball' || '' }}")
+    expect(readFileSync(join(ROOT, '.harness/checks/registry.mjs'), 'utf8'))
+      .toContain('test:packed-delegation-supplied')
     expect(workflow).toContain('{ id: win32, os: windows-latest }')
     expect(workflow).toContain('DSH_COMPATIBILITY_RECEIPT')
     expect(workflow).toContain('actions/upload-artifact@')

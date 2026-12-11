@@ -18,6 +18,7 @@ const HISTORICAL_DOCS = new Map([
 ])
 const MACHINE_DOC_ALLOWLIST = [
   { prefix: '.github/', reason: 'Workflow and issue metadata are machine contracts, not current product prose.' },
+  { prefix: '.harness/tests/fixtures/', reason: 'Harness self-test fixtures are frozen machine baselines.' },
   { prefix: 'benchmarks/', reason: 'Frozen evidence fixtures retain versioned field names.' },
   { prefix: 'contracts/', reason: 'Published machine contracts retain explicit compatibility fields.' },
   { prefix: 'tests/fixtures/', reason: 'Frozen compatibility fixtures preserve historical wire bytes.' },
