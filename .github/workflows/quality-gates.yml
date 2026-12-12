@@ -24,17 +24,17 @@ env:
 jobs:
   dependency-preflight:
     name: registry dependency preflight
+    if: inputs.dsh-source-artifact == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.19.0
-      - if: inputs.dsh-source-artifact == ''
-        run: node scripts/verify-dependency-preflight.mjs --record dependency-preflight-snapshot.json --output dependency-preflight-report.json
-      - if: inputs.dsh-source-artifact == '' && always()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+      - run: node scripts/verify-dependency-preflight.mjs --record dependency-preflight-snapshot.json --output dependency-preflight-report.json
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dependency-preflight-quality-${{ github.run_attempt }}
           path: |
@@ -44,6 +44,7 @@ jobs:
 
   quality:
     needs: dependency-preflight
+    if: always() && (needs.dependency-preflight.result == 'success' || needs.dependency-preflight.result == 'skipped')
     name: quality (${{ matrix.os }}, Node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
@@ -59,13 +60,13 @@ jobs:
           - os: ubuntu-24.04
             node: 24.19.0
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 11.21.0
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
           cache: pnpm
@@ -75,7 +76,7 @@ jobs:
       - id: dsh-test-source
         run: >-
           node -e "require('node:fs').appendFileSync(process.env.GITHUB_OUTPUT, 'tag=dsh-v' + require('./contracts/compatibility.json').latestTestedDshVersion + '\n')"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: deepseek-ai/deepseek-harness
           ref: ${{ steps.dsh-test-source.outputs.tag }}
@@ -87,7 +88,7 @@ jobs:
             packages/client/ui-session/src
           sparse-checkout-cone-mode: false
       - if: inputs.dsh-source-artifact != ''
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ inputs.dsh-source-artifact }}
           path: ${{ runner.temp }}/dsh-npm
@@ -102,6 +103,7 @@ jobs:
 
   compatibility:
     needs: dependency-preflight
+    if: always() && (needs.dependency-preflight.result == 'success' || needs.dependency-preflight.result == 'skipped')
     name: packed E2E (${{ matrix.platform.id }}, ${{ matrix.dsh.channel }}, Node ${{ matrix.node }})
     runs-on: ${{ matrix.platform.os }}
     timeout-minutes: 25
@@ -114,21 +116,21 @@ jobs:
         node: [22.19.0, 24.19.0]
         dsh: ${{ fromJSON(inputs.dsh-source-artifact != '' && '[{"channel":"latest-tested"}]' || '[{"channel":"minimum"},{"channel":"latest-tested"}]') }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - if: inputs.tarball-artifact != ''
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ inputs.tarball-artifact }}
           path: package-tarball
       - if: inputs.dsh-source-artifact != ''
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ inputs.dsh-source-artifact }}
           path: ${{ runner.temp }}/dsh-npm
-      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 11.21.0
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
           cache: pnpm
@@ -148,7 +150,7 @@ jobs:
           DSH_COMPATIBILITY_RECEIPT: ${{ inputs.dsh-source-artifact == '' && format('compatibility-{0}-{1}-{2}.json', matrix.platform.id, matrix.dsh.channel, matrix.node) || '' }}
           DSH_LEGION_TARBALL_DIR: ${{ inputs.tarball-artifact != '' && 'package-tarball' || '' }}
       - if: inputs.dsh-source-artifact == ''
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: compatibility-${{ matrix.platform.id }}-${{ matrix.dsh.channel }}-${{ matrix.node }}
           path: |
