@@ -44,7 +44,7 @@ jobs:
 
   quality:
     needs: dependency-preflight
-    if: always() && (needs.dependency-preflight.result == 'success' || needs.dependency-preflight.result == 'skipped')
+    if: ${{ !cancelled() && (needs.dependency-preflight.result == 'success' || needs.dependency-preflight.result == 'skipped') }}
     name: quality (${{ matrix.os }}, Node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
@@ -103,7 +103,7 @@ jobs:
 
   compatibility:
     needs: dependency-preflight
-    if: always() && (needs.dependency-preflight.result == 'success' || needs.dependency-preflight.result == 'skipped')
+    if: ${{ !cancelled() && (needs.dependency-preflight.result == 'success' || needs.dependency-preflight.result == 'skipped') }}
     name: packed E2E (${{ matrix.platform.id }}, ${{ matrix.dsh.channel }}, Node ${{ matrix.node }})
     runs-on: ${{ matrix.platform.os }}
     timeout-minutes: 25
